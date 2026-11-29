@@ -178,10 +178,21 @@ private:
 
         mcp_server.AddTool(
             "self.chime.now",
-            "Announce the current time immediately, ignoring quiet hours",
+            "Get the current local time as HH:MM. Returns the time text so you can phrase "
+            "the reply yourself; when the device is idle it also announces the time aloud.",
             PropertyList(),
             [](const PropertyList&) -> ReturnValue {
-                return HourlyChime::GetInstance().ChimeNow();
+                auto& chime = HourlyChime::GetInstance();
+                if (!chime.IsTimeSynced()) {
+                    return std::string("time_not_synced");
+                }
+                std::string now_text = chime.TimeString();
+                // 空闲态才主动播报；正在回复用户时只把时间交给模型措辞，
+                // 避免在 speaking 状态下打断自己的 TTS 而触发非法状态转换。
+                if (Application::GetInstance().GetDeviceState() == kDeviceStateIdle) {
+                    chime.ChimeNow();
+                }
+                return now_text;
             });
     }
 

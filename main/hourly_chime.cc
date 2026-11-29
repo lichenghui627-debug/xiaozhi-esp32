@@ -1,6 +1,7 @@
 #include "hourly_chime.h"
 
 #include "application.h"
+#include "board.h"
 #include "settings.h"
 
 #include <esp_log.h>
@@ -24,6 +25,14 @@ constexpr time_t kMinSyncedEpoch = 1735689600;
 // 整点后的触发窗口（秒）。轮询周期取窗口一半，保证至少命中两次。
 constexpr int kTriggerWindowSec = 15;
 constexpr uint64_t kTickIntervalUs = 5ULL * 1000 * 1000;
+
+// 时间刚同步时放宽的补报窗口（秒）。设备开机若正好跨过整点，
+// 同步完成时刻可能已过 15 秒窗口，放宽到 90 秒可补上本小时那一次。
+constexpr int kCatchUpWindowSec = 90;
+
+// 心跳日志节流：每秒拍一次 tick 时，仅当 tm_sec 小于该值才打印（每分钟一行）。
+// 日志用于确认定时器存活、系统时间与输出音量三个关键量。
+constexpr int kHeartbeatSecThreshold = 5;
 
 // 注入文本后若服务器迟迟没有把状态推进到 speaking，用一次性定时器兜底回 idle，
 // 避免设备卡在 connecting。定时器只创建一次，复用而非每次新建，避免泄漏。
@@ -122,6 +131,18 @@ bool HourlyChime::IsTimeSynced() const {
     return time(nullptr) >= kMinSyncedEpoch;
 }
 
+std::string HourlyChime::TimeString() const {
+    time_t now = time(nullptr);
+    if (now < kMinSyncedEpoch) {
+        return std::string();
+    }
+    struct tm tmv = {};
+    gmtime_r(&now, &tmv);
+    char buf[16];
+    std::snprintf(buf, sizeof(buf), "%02d:%02d", tmv.tm_hour, tmv.tm_min);
+    return std::string(buf);
+}
+
 bool HourlyChime::InQuietHours(int hour) const {
     if (quiet_start_ == quiet_end_) {
         return false;
@@ -135,7 +156,7 @@ bool HourlyChime::InQuietHours(int hour) const {
 
 void HourlyChime::TickCallback(void* arg) {
     auto* self = static_cast<HourlyChime*>(arg);
-    if (self == nullptr || !self->enabled_ || !self->IsTimeSynced()) {
+    if (self == nullptr) {
         return;
     }
 
@@ -143,15 +164,42 @@ void HourlyChime::TickCallback(void* arg) {
     struct tm tmv = {};
     // 注意：不使用 localtime_r。OTA 同步阶段已把时区偏移并入时间戳。
     gmtime_r(&now, &tmv);
+    const bool synced = (now >= kMinSyncedEpoch);
 
-    if (!self->ShouldChime(tmv, now)) {
+    // 心跳：首次执行必打一行（证明定时器真的跑了），之后每分钟一行。
+    // 顺带把输出音量打出来，便于排查“有动作但没声音”。
+    if (!self->first_tick_logged_ || tmv.tm_sec < kHeartbeatSecThreshold) {
+        self->first_tick_logged_ = true;
+        int volume = -1;
+        AudioCodec* codec = Board::GetInstance().GetAudioCodec();
+        if (codec != nullptr) {
+            volume = codec->output_volume();
+        }
+        ESP_LOGI(TAG, "Tick %02d:%02d:%02d epoch=%lld synced=%d enabled=%d state=%d vol=%d",
+                 tmv.tm_hour, tmv.tm_min, tmv.tm_sec, (long long)now, synced ? 1 : 0,
+                 self->enabled_ ? 1 : 0, (int)Application::GetInstance().GetDeviceState(), volume);
+    }
+
+    if (!self->enabled_ || !synced) {
+        self->was_synced_ = false;
+        return;
+    }
+
+    const bool just_synced = !self->was_synced_;
+    if (just_synced) {
+        self->was_synced_ = true;
+        ESP_LOGI(TAG, "Time became available at %02d:%02d:%02d", tmv.tm_hour, tmv.tm_min, tmv.tm_sec);
+    }
+
+    if (!self->ShouldChime(tmv, now, just_synced)) {
         return;
     }
     self->DoChime(tmv.tm_hour);
 }
 
-bool HourlyChime::ShouldChime(const struct tm& tmv, time_t now) {
-    if (tmv.tm_min != 0 || tmv.tm_sec >= kTriggerWindowSec) {
+bool HourlyChime::ShouldChime(const struct tm& tmv, time_t now, bool allow_catch_up) {
+    const int window = allow_catch_up ? kCatchUpWindowSec : kTriggerWindowSec;
+    if (tmv.tm_min != 0 || tmv.tm_sec >= window) {
         return false;
     }
 

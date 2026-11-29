@@ -4,6 +4,7 @@
 #include <esp_timer.h>
 
 #include <ctime>
+#include <string>
 
 // 整点报时。
 //
@@ -34,6 +35,9 @@ public:
 
     bool IsTimeSynced() const;
 
+    // 当前时间文本 "HH:MM"，时间未同步时返回空串。供 MCP 工具把时间交给模型措辞。
+    std::string TimeString() const;
+
 private:
     HourlyChime() = default;
     ~HourlyChime();
@@ -43,13 +47,16 @@ private:
     static void TickCallback(void* arg);
 
     bool InQuietHours(int hour) const;
-    bool ShouldChime(const struct tm& tmv, time_t now);
+    // allow_catch_up：时间刚同步时放宽窗口，用于补报本小时错过的整点。
+    bool ShouldChime(const struct tm& tmv, time_t now, bool allow_catch_up);
     void DoChime(int hour);
 
     bool enabled_ = true;
     int quiet_start_ = 23;
     int quiet_end_ = 7;
     time_t last_chime_slot_ = 0;  // 已处理的小时槽（epoch / 3600）
+    bool was_synced_ = false;     // 上一拍时间是否已同步，用于检测同步时刻
+    bool first_tick_logged_ = false;
     esp_timer_handle_t timer_ = nullptr;
 };
 
