@@ -180,8 +180,11 @@ void HourlyChime::DoChime(int hour) {
     const time_t now = time(nullptr);
     last_chime_slot_ = now / 3600;
 
-    char text[64];
-    std::snprintf(text, sizeof(text), "整点报时，现在是%d点整", hour);
+    char text[192];
+    // 措辞要明确：这是系统播报而不是用户提问，否则服务器 LLM 会去调用
+    // self.chime.now 工具，形成"报时触发报时"的递归。缓冲区按 UTF-8 预留。
+    std::snprintf(text, sizeof(text),
+                  "系统整点自动播报。现在是%d点整，请直接播报当前时间，不要调用任何工具。", hour);
 
     // esp_timer 回调运行在定时器任务里，协议与状态机只能在主任务操作，必须切线程
     Application::GetInstance().Schedule([message = std::string(text)]() {
@@ -206,6 +209,12 @@ void HourlyChime::DoChime(int hour) {
 bool HourlyChime::ChimeNow() {
     if (!IsTimeSynced()) {
         ESP_LOGW(TAG, "Chime now refused: time not synced");
+        return false;
+    }
+    // 防自我递归：服务器 LLM 可能把播报请求解读成"调用 self.chime.now"，
+    // 若此时放行就会在报时进行中再排一次报时。只有空闲态才允许触发。
+    if (Application::GetInstance().GetDeviceState() != kDeviceStateIdle) {
+        ESP_LOGW(TAG, "Chime now skipped: device busy");
         return false;
     }
     time_t now = time(nullptr);

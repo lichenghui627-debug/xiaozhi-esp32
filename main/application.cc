@@ -1434,13 +1434,25 @@ bool Application::EnsureAudioChannel() {
         return false;
     }
     if (protocol_->IsAudioChannelOpened()) {
+        // 通道已开但仍停在 connecting 时会话无法推进，这里补一次状态归位
+        if (GetDeviceState() == kDeviceStateConnecting) {
+            SetListeningMode(GetDefaultListeningMode());
+        }
         return true;
     }
     SetDeviceState(kDeviceStateConnecting);
+
+    // 与唤醒词流程保持一致：连接前切性能模式，降低首包延迟
+    Board::GetInstance().SetPowerSaveLevel(PowerSaveLevel::PERFORMANCE);
+
     if (!protocol_->OpenAudioChannel()) {
         SetDeviceState(kDeviceStateIdle);
         return false;
     }
+
+    // 关键：状态机只允许 connecting -> listening，不允许 connecting -> speaking。
+    // 少了这一步，服务器推 TTS 时会被判定为非法转换并丢弃，表现为"报了但不出声"。
+    SetListeningMode(GetDefaultListeningMode());
     return true;
 }
 
