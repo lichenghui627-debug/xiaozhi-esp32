@@ -1,13 +1,24 @@
 #include "hourly_chime.h"
 
 #include "application.h"
+#include "assets/lang_config.h"
 #include "board.h"
 #include "settings.h"
 
 #include <esp_log.h>
 
+#include <array>
 #include <cstdio>
 #include <string>
+#include <string_view>
+
+// 本地语音播报说明
+// -----------------
+// 曾尝试伪造 {"type":"listen","state":"detect","text":"..."} 让云端 TTS 念出来，
+// 官方服务端直接拒绝：ERROR: Detect is only for wake words, do not send long texts.
+// 该通道只服务唤醒词，官方也没有对外提供"文本转语音"接口（见 78/xiaozhi-esp32#1327）。
+// 因此改为纯本地播放：24 段整点语音以 ogg 形式编进固件（assets/locales/zh-CN/chime_N.ogg
+// 由构建流水线生成），播放走 AudioService::PlaySound，完全不依赖网络与服务端。
 
 #define TAG "HourlyChime"
 
@@ -31,6 +42,21 @@ constexpr uint64_t kTickIntervalUs = 5ULL * 1000 * 1000;
 // 心跳日志节流：每秒拍一次 tick 时，仅当 tm_sec 小于该值才打印（每分钟一行）。
 // 日志用于确认定时器存活、系统时间与输出音量三个关键量。
 constexpr int kHeartbeatSecThreshold = 5;
+
+// 24 段整点语音，符号由 gen_lang.py 从 assets/locales/zh-CN/chime_<hour>.ogg 生成。
+// 首次调用时初始化，静态存储期，避免每次报时重复构造。
+const std::array<std::string_view, 24>& ChimeSounds() {
+    static const std::array<std::string_view, 24> kTable{
+        Lang::Sounds::OGG_CHIME_0,  Lang::Sounds::OGG_CHIME_1,  Lang::Sounds::OGG_CHIME_2,
+        Lang::Sounds::OGG_CHIME_3,  Lang::Sounds::OGG_CHIME_4,  Lang::Sounds::OGG_CHIME_5,
+        Lang::Sounds::OGG_CHIME_6,  Lang::Sounds::OGG_CHIME_7,  Lang::Sounds::OGG_CHIME_8,
+        Lang::Sounds::OGG_CHIME_9,  Lang::Sounds::OGG_CHIME_10, Lang::Sounds::OGG_CHIME_11,
+        Lang::Sounds::OGG_CHIME_12, Lang::Sounds::OGG_CHIME_13, Lang::Sounds::OGG_CHIME_14,
+        Lang::Sounds::OGG_CHIME_15, Lang::Sounds::OGG_CHIME_16, Lang::Sounds::OGG_CHIME_17,
+        Lang::Sounds::OGG_CHIME_18, Lang::Sounds::OGG_CHIME_19, Lang::Sounds::OGG_CHIME_20,
+        Lang::Sounds::OGG_CHIME_21, Lang::Sounds::OGG_CHIME_22, Lang::Sounds::OGG_CHIME_23};
+    return kTable;
+}
 
 // 注入文本后若服务器迟迟没有把状态推进到 speaking，用一次性定时器兜底回 idle，
 // 避免设备卡在 connecting。定时器只创建一次，复用而非每次新建，避免泄漏。
@@ -233,33 +259,23 @@ bool HourlyChime::ShouldChime(const struct tm& tmv, time_t now) {
 }
 
 void HourlyChime::DoChime(int hour) {
-    const time_t now = time(nullptr);
-    last_chime_slot_ = now / 3600;
+    last_chime_slot_ = time(nullptr) / 3600;
+    const int h = (hour < 0 || hour > 23) ? 0 : hour;
 
-    char text[192];
-    // 措辞要明确：这是系统播报而不是用户提问，否则服务器 LLM 会去调用
-    // self.chime.now 工具，形成"报时触发报时"的递归。缓冲区按 UTF-8 预留。
-    std::snprintf(text, sizeof(text),
-                  "系统整点自动播报。现在是%d点整，请直接播报当前时间，不要调用任何工具。", hour);
-
-    // esp_timer 回调运行在定时器任务里，协议与状态机只能在主任务操作，必须切线程
-    Application::GetInstance().Schedule([message = std::string(text)]() {
+    // esp_timer 回调运行在定时器任务里，播放要切回主任务，避免和音频线程争锁。
+    Application::GetInstance().Schedule([h]() {
         auto& app = Application::GetInstance();
         if (app.GetDeviceState() != kDeviceStateIdle) {
             ESP_LOGW(TAG, "Chime dropped: state changed before dispatch");
             return;
         }
-        if (!app.EnsureAudioChannel()) {
-            ESP_LOGW(TAG, "Chime dropped: audio channel unavailable");
-            return;
-        }
-        ArmConnectGuard();
-        if (!app.InjectUserText(message)) {
-            ESP_LOGW(TAG, "Chime dropped: inject failed");
-        }
+        // 直接播放内嵌 ogg。PlaySound 内部会在功放关闭时自动上电，
+        // 播完由 audio_power_timer 收回，不需要手动管输出使能。
+        app.PlaySound(ChimeSounds()[h]);
+        ESP_LOGI(TAG, "Chime played: hour=%d", h);
     });
 
-    ESP_LOGI(TAG, "Chime queued: %s", text);
+    ESP_LOGI(TAG, "Chime queued: hour=%d (local ogg playback)", h);
 }
 
 bool HourlyChime::ChimeNow() {

@@ -37,6 +37,26 @@ jobs:
         shell: bash
         run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
 
+      # 整点语音在编译前生成，编译时由 gen_lang.py 以汇编符号编进 app。
+      # 云端有网络和 ffmpeg，本地两样都没有，所以这一步只能放在这里做。
+      - name: Generate hourly chime audio
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo "--- ffmpeg ---"
+          if ! command -v ffmpeg >/dev/null 2>&1; then
+            (apt-get update -qq && apt-get install -y -qq --no-install-recommends ffmpeg) \
+              || echo "apt 装 ffmpeg 失败，改用 imageio-ffmpeg 的静态构建"
+          fi
+          command -v ffmpeg >/dev/null 2>&1 && ffmpeg -version | head -1 || echo "系统无 ffmpeg"
+          echo "--- deps ---"
+          python -m pip install --quiet --no-cache-dir edge-tts imageio-ffmpeg
+          echo "--- synth ---"
+          python scripts/gen_chime_audio.py
+          echo "--- check ---"
+          ls -1 main/assets/locales/zh-CN/chime_*.ogg | wc -l
+          du -ch main/assets/locales/zh-CN/chime_*.ogg | tail -1
+
       - name: Build firmware
         shell: bash
         env:
