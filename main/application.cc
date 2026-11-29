@@ -1,4 +1,5 @@
 #include "application.h"
+#include "hourly_chime.h"  // [hourly_chime]
 #include "assets.h"
 #include "assets/lang_config.h"
 #include "audio_codec.h"
@@ -187,6 +188,9 @@ void Application::Initialize() {
 
     // Start network asynchronously
     board.StartNetwork();
+
+    // [hourly_chime] 整点报时。定时器立即启动，时间未同步时会自动保持静默。
+    HourlyChime::GetInstance().Initialize();
 
     // Update the status bar immediately to show the network state
     display->UpdateStatusBar(true);
@@ -1422,6 +1426,32 @@ bool Application::CanEnterSleepMode() {
 
 void Application::RegisterMcpBroadcastCallback(std::function<void(const std::string&)> callback) {
     mcp_broadcast_callback_ = std::move(callback);
+}
+
+// [hourly_chime]
+bool Application::EnsureAudioChannel() {
+    if (protocol_ == nullptr) {
+        return false;
+    }
+    if (protocol_->IsAudioChannelOpened()) {
+        return true;
+    }
+    SetDeviceState(kDeviceStateConnecting);
+    if (!protocol_->OpenAudioChannel()) {
+        SetDeviceState(kDeviceStateIdle);
+        return false;
+    }
+    return true;
+}
+
+// [hourly_chime]
+bool Application::InjectUserText(const std::string& text) {
+    if (protocol_ == nullptr || !protocol_->IsAudioChannelOpened()) {
+        return false;
+    }
+    protocol_->SendUserText(text);
+    ESP_LOGI(TAG, "Inject user text: %s", text.c_str());
+    return true;
 }
 
 void Application::SendMcpMessage(const std::string& payload) {

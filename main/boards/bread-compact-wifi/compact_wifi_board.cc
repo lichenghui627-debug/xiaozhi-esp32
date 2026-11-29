@@ -7,6 +7,7 @@
 #include "config.h"
 #include "mcp_server.h"
 #include "lamp_controller.h"
+#include "hourly_chime.h"  // [hourly_chime]
 #include "led/single_led.h"
 #include "assets/lang_config.h"
 
@@ -150,6 +151,38 @@ private:
     // 物联网初始化，逐步迁移到 MCP 协议
     void InitializeTools() {
         static LampController lamp(LAMP_GPIO);
+
+        // [hourly_chime] 整点报时的语音开关与静音时段，同时供 MCP 调用
+        auto& mcp_server = McpServer::GetInstance();
+        mcp_server.AddTool(
+            "self.chime.set_enabled",
+            "Enable or disable the hourly time announcement",
+            PropertyList({Property("enabled", kPropertyTypeBoolean)}),
+            [](const PropertyList& properties) -> ReturnValue {
+                bool on = properties["enabled"].value<bool>();
+                HourlyChime::GetInstance().SetEnabled(on);
+                return on;
+            });
+
+        mcp_server.AddTool(
+            "self.chime.set_quiet_hours",
+            "Set quiet hours for the hourly chime, 24h clock, end is exclusive",
+            PropertyList({Property("start_hour", kPropertyTypeInteger, 23, 0, 23),
+                           Property("end_hour", kPropertyTypeInteger, 7, 0, 23)}),
+            [](const PropertyList& properties) -> ReturnValue {
+                int start = properties["start_hour"].value<int>();
+                int end = properties["end_hour"].value<int>();
+                HourlyChime::GetInstance().SetQuietHours(start, end);
+                return true;
+            });
+
+        mcp_server.AddTool(
+            "self.chime.now",
+            "Announce the current time immediately, ignoring quiet hours",
+            PropertyList(),
+            [](const PropertyList&) -> ReturnValue {
+                return HourlyChime::GetInstance().ChimeNow();
+            });
     }
 
 public:

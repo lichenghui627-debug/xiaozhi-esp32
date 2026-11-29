@@ -38,6 +38,7 @@ set(SOURCES "audio/audio_codec.cc"
             "application.cc"
             "ota.cc"
             "settings.cc"
+            "hourly_chime.cc"  # [hourly_chime]
             "device_state_machine.cc"
             "assets.cc"
             "main.cc"

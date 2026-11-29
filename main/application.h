@@ -115,6 +115,8 @@ public:
     bool UpgradeFirmware(const std::string& url, const std::string& version = "");
     bool CanEnterSleepMode();
     void SendMcpMessage(const std::string& payload);
+    bool EnsureAudioChannel();  // [hourly_chime]
+    bool InjectUserText(const std::string& text);  // [hourly_chime]
     void RegisterMcpBroadcastCallback(std::function<void(const std::string&)> callback);
     void SetAecMode(AecMode mode);
     AecMode GetAecMode() const { return aec_mode_; }
