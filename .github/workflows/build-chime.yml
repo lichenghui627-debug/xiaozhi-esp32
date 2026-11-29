@@ -1,0 +1,71 @@
+name: Build Hourly Chime Firmware
+
+# 只为一个目的存在：把 hourly_chime 补丁编译成可直接 esptool 刷写的 merged-binary.bin。
+# 不跑矩阵、不跑测试，出包即止，省时间。
+
+on:
+  # 只保留手动/API 触发。补丁文件是逐个通过 Contents API 提交的，
+  # 若挂 push 触发器，9 个文件会触发 9 次构建，纯属浪费。
+  workflow_dispatch:
+    inputs:
+      board:
+        description: "Board type (main/boards/<name>)"
+        required: true
+        default: bread-compact-wifi
+      variant:
+        description: "Build variant name (config.json 里的 builds[].name)"
+        required: true
+        default: bread-compact-wifi
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build ${{ inputs.variant || 'bread-compact-wifi' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    container:
+      image: espressif/idf:release-v6.1
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 1
+
+      - name: Mark workspace safe for git
+        shell: bash
+        run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
+
+      - name: Build firmware
+        shell: bash
+        env:
+          BOARD: ${{ inputs.board || 'bread-compact-wifi' }}
+          VARIANT: ${{ inputs.variant || 'bread-compact-wifi' }}
+        run: |
+          set -euo pipefail
+          source "$IDF_PATH/export.sh"
+          echo "IDF: $(idf.py --version)"
+          python scripts/build.py "$BOARD" --name "$VARIANT"
+          echo "--- output ---"
+          ls -lh build/merged-binary.bin
+          python -c "import hashlib;d=open('build/merged-binary.bin','rb').read();print('SIZE:',len(d));print('MD5 :',hashlib.md5(d).hexdigest());print('HEAD:',d[:4].hex())"
+
+      - name: Upload merged binary
+        uses: actions/upload-artifact@v7
+        with:
+          name: chime-${{ inputs.variant || 'bread-compact-wifi' }}
+          path: build/merged-binary.bin
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Upload build log on failure
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: build-log-${{ github.run_id }}
+          path: |
+            build/log/*.log
+            build/**/*.log
+          if-no-files-found: ignore
+          retention-days: 7
