@@ -47,8 +47,8 @@ private:
     static void TickCallback(void* arg);
 
     bool InQuietHours(int hour) const;
-    // allow_catch_up：时间刚同步时放宽窗口，用于补报本小时错过的整点。
-    bool ShouldChime(const struct tm& tmv, time_t now, bool allow_catch_up);
+    // 整点窗口内是否该报时。设备忙时返回 false 但不占用小时槽，等回到空闲再补报。
+    bool ShouldChime(const struct tm& tmv, time_t now);
     void DoChime(int hour);
 
     bool enabled_ = true;

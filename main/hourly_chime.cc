@@ -22,13 +22,11 @@ constexpr const char* kKeyQuietEnd = "quiet_end";
 // 未同步时 time() 返回 1970 附近的小值，必须在这种状态下保持静默。
 constexpr time_t kMinSyncedEpoch = 1735689600;
 
-// 整点后的触发窗口（秒）。轮询周期取窗口一半，保证至少命中两次。
-constexpr int kTriggerWindowSec = 15;
+// 整点触发窗口（秒）：整个 0 分钟都算窗口。
+// 实测整点撞上用户对话时会被判忙，15 秒窗口太窄——等设备回到空闲早过了窗口，
+// 而且旧逻辑一判忙就占住小时槽，本小时彻底放弃。改为 60 秒窗口 + 不占槽等待。
+constexpr int kTriggerWindowSec = 60;
 constexpr uint64_t kTickIntervalUs = 5ULL * 1000 * 1000;
-
-// 时间刚同步时放宽的补报窗口（秒）。设备开机若正好跨过整点，
-// 同步完成时刻可能已过 15 秒窗口，放宽到 90 秒可补上本小时那一次。
-constexpr int kCatchUpWindowSec = 90;
 
 // 心跳日志节流：每秒拍一次 tick 时，仅当 tm_sec 小于该值才打印（每分钟一行）。
 // 日志用于确认定时器存活、系统时间与输出音量三个关键量。
@@ -191,19 +189,27 @@ void HourlyChime::TickCallback(void* arg) {
         ESP_LOGI(TAG, "Time became available at %02d:%02d:%02d", tmv.tm_hour, tmv.tm_min, tmv.tm_sec);
     }
 
-    if (!self->ShouldChime(tmv, now, just_synced)) {
+    if (!self->ShouldChime(tmv, now)) {
         return;
     }
     self->DoChime(tmv.tm_hour);
 }
 
-bool HourlyChime::ShouldChime(const struct tm& tmv, time_t now, bool allow_catch_up) {
-    const int window = allow_catch_up ? kCatchUpWindowSec : kTriggerWindowSec;
-    if (tmv.tm_min != 0 || tmv.tm_sec >= window) {
+bool HourlyChime::ShouldChime(const struct tm& tmv, time_t now) {
+    const time_t slot = now / 3600;
+
+    if (tmv.tm_min != 0) {
+        // 离开整点分钟：本小时始终没报成，说明整个窗口设备都忙，放弃而不是无限等
+        if (tmv.tm_min == 1 && tmv.tm_sec < 10 && slot != last_chime_slot_) {
+            last_chime_slot_ = slot;
+            ESP_LOGW(TAG, "Give up this hour: device busy through the whole window");
+        }
+        return false;
+    }
+    if (tmv.tm_sec >= kTriggerWindowSec) {
         return false;
     }
 
-    const time_t slot = now / 3600;
     if (slot == last_chime_slot_) {
         return false;  // 本小时已处理过，防重复触发
     }
@@ -214,10 +220,12 @@ bool HourlyChime::ShouldChime(const struct tm& tmv, time_t now, bool allow_catch
         return false;
     }
 
-    // 设备正在说话、监听、升级或未联网时不打断，本小时不再重试
+    // 关键改动：忙的时候只等待，不占槽。
+    // 旧逻辑一判忙就占住小时槽，整点正好在对话就直接丢掉这一小时。
     if (Application::GetInstance().GetDeviceState() != kDeviceStateIdle) {
-        last_chime_slot_ = slot;
-        ESP_LOGW(TAG, "Skip: device busy");
+        ESP_LOGI(TAG, "Waiting for idle: state=%d at %02d:%02d:%02d",
+                 (int)Application::GetInstance().GetDeviceState(),
+                 tmv.tm_hour, tmv.tm_min, tmv.tm_sec);
         return false;
     }
 
