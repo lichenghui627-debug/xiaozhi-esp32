@@ -4,6 +4,8 @@ name: Build Hourly Chime Firmware
 # 不跑矩阵、不跑测试，出包即止，省时间。
 
 on:
+  # 只保留手动/API 触发。补丁文件是逐个通过 Contents API 提交的，
+  # 若挂 push 触发器，9 个文件会触发 9 次构建，纯属浪费。
   workflow_dispatch:
     inputs:
       board:
@@ -14,15 +16,6 @@ on:
         description: "Build variant name (config.json 里的 builds[].name)"
         required: true
         default: bread-compact-wifi
-  push:
-    branches:
-      - chime
-    paths:
-      - "main/hourly_chime.*"
-      - "main/application.*"
-      - "main/protocols/**"
-      - "main/boards/bread-compact-wifi/**"
-      - ".github/workflows/build-chime.yml"
 
 permissions:
   contents: read
@@ -31,6 +24,7 @@ jobs:
   build:
     name: Build ${{ inputs.variant || 'bread-compact-wifi' }}
     runs-on: ubuntu-latest
+    timeout-minutes: 60
     container:
       image: espressif/idf:release-v6.1
     steps:
