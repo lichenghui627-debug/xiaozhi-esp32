@@ -60,6 +60,12 @@ jobs:
           python -m pip install --quiet --no-cache-dir edge-tts imageio-ffmpeg
           echo "--- synth ---"
           python scripts/gen_chime_audio.py
+          echo "--- regenerate lang_config.h ---"
+          # CMake 的 add_custom_command 只依赖 language.json，不依赖 ogg 文件，
+          # 而 lang_config.h 是仓库里已提交的产物，时间戳更新，不会自动重建。
+          # 这里显式跑一次，让 OGG_CHIME_* 符号出现在头文件里。
+          python scripts/gen_lang.py --language zh-CN --output main/assets/lang_config.h
+          grep -c "OGG_CHIME_" main/assets/lang_config.h
           echo "--- check ---"
           ls -1 main/assets/locales/zh-CN/chime_*.ogg | wc -l
           du -ch main/assets/locales/zh-CN/chime_*.ogg | tail -1
