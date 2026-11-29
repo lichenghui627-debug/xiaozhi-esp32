@@ -24,13 +24,10 @@ CN_DIGITS = ["零", "一", "二", "三", "四", "五", "六", "七", "八", "九
 OUT_DIR = os.path.join("main", "assets", "locales", "zh-CN")
 # 采样率 16k、单声道、60ms 帧：与固件 opus 解码器的期望参数一致，
 # 参数不对会在解码阶段丢帧，表现为"播了但没声"。
-FFMPEG_ARGS = [
-    "-c:a", "libopus",
-    "-b:a", "16k",
-    "-ac", "1",
-    "-ar", "16000",
-    "-frame_duration", "60",
-]
+BASE_ARGS = ["-ac", "1", "-ar", "16000", "-frame_duration", "60"]
+# 首选 libopus；静态构建里没有时退回 ffmpeg 实验性 opus 编码器（音质差但能解码）。
+OPUS_ARGS = ["-c:a", "libopus", "-b:a", "16k", *BASE_ARGS]
+OPUS_NATIVE_ARGS = ["-c:a", "opus", "-strict", "-2", "-b:a", "16k", *BASE_ARGS]
 
 
 def cn_hour(hour: int) -> str:
@@ -60,6 +57,36 @@ def find_ffmpeg() -> str:
     sys.exit("找不到 ffmpeg。请在 CI 里 apt-get install ffmpeg，或 pip install imageio-ffmpeg。")
 
 
+def pick_args(ffmpeg: str) -> list:
+    """探测是否有 libopus 编码器，决定用哪组参数。"""
+    try:
+        out = subprocess.run(
+            [ffmpeg, "-hide_banner", "-encoders"],
+            capture_output=True,
+            text=True,
+            timeout=60,
+        ).stdout
+    except Exception as exc:  # noqa: BLE001
+        sys.exit(f"ffmpeg 无法执行：{exc}")
+
+    if "libopus" in out:
+        print("encoder: libopus", flush=True)
+        return OPUS_ARGS
+    print("encoder: 缺少 libopus，退回实验性 opus 编码器", flush=True)
+    print("  opus 相关行：", [l.strip() for l in out.splitlines() if "opus" in l.lower()][:5], flush=True)
+    return OPUS_NATIVE_ARGS
+
+
+def encode(ffmpeg: str, args: list, mp3: str, ogg: str) -> None:
+    proc = subprocess.run(
+        [ffmpeg, "-y", "-loglevel", "error", "-i", mp3, *args, ogg],
+        capture_output=True,
+        text=True,
+    )
+    if proc.returncode != 0:
+        sys.exit(f"ffmpeg 编码失败：\n{proc.stderr[-800:]}")
+
+
 async def synth(text: str, mp3_path: str, voice: str) -> None:
     import edge_tts
 
@@ -86,6 +113,7 @@ async def main() -> int:
     os.makedirs(OUT_DIR, exist_ok=True)
     ffmpeg = find_ffmpeg()
     print(f"ffmpeg: {ffmpeg}", flush=True)
+    encode_args = pick_args(ffmpeg)
     print(f"voice : {args.voice}", flush=True)
 
     with tempfile.TemporaryDirectory() as tmp:
@@ -94,10 +122,7 @@ async def main() -> int:
             mp3 = os.path.join(tmp, f"{hour}.mp3")
             ogg = os.path.join(OUT_DIR, f"chime_{hour}.ogg")
             await synth(text, mp3, args.voice)
-            subprocess.run(
-                [ffmpeg, "-y", "-loglevel", "error", "-i", mp3, *FFMPEG_ARGS, ogg],
-                check=True,
-            )
+            encode(ffmpeg, encode_args, mp3, ogg)
             size = os.path.getsize(ogg)
             if size < 800:
                 sys.exit(f"chime_{hour}.ogg 只有 {size} 字节，转码可疑")

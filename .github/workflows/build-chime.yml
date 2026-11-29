@@ -44,17 +44,19 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          echo "--- ffmpeg ---"
-          if ! command -v ffmpeg >/dev/null 2>&1; then
-            (apt-get update -qq && apt-get install -y -qq --no-install-recommends ffmpeg) \
-              || echo "apt 装 ffmpeg 失败，改用 imageio-ffmpeg 的静态构建"
-          fi
-          ffmpeg -version | head -1
-          ffmpeg -hide_banner -encoders 2>/dev/null | grep -q libopus \
-            && echo "libopus: ok" || echo "libopus: MISSING"
+          echo "--- ffmpeg: apt 优先，失败就靠 imageio-ffmpeg ---"
+          for i in 1 2 3; do
+            if command -v ffmpeg >/dev/null 2>&1; then
+              echo "已有 ffmpeg，跳过 apt"
+              break
+            fi
+            (apt-get -o Acquire::Retries=3 update -qq \
+              && apt-get install -y -qq --no-install-recommends ffmpeg) && break
+            echo "apt 第 $i 次失败，重试"
+            sleep 3
+          done
           echo "--- python env ---"
           source "$IDF_PATH/export.sh"
-          python -m pip --version
           python -m pip install --quiet --no-cache-dir edge-tts imageio-ffmpeg
           echo "--- synth ---"
           python scripts/gen_chime_audio.py
