@@ -160,6 +160,9 @@ private:
     bool play_popup_on_listening_ = false;  // Flag to play popup sound after state changes to listening
     bool pending_listening_start_ = false;  // Waiting for playback to drain before starting listening (auto mode)
     int clock_ticks_ = 0;
+    // [listen_timeout] Auto-exit listening when the user stops talking.
+    int listen_idle_seconds_ = 0;   // seconds without voice activity in listening state
+    int listen_total_seconds_ = 0;  // total seconds spent in listening state
     TaskHandle_t activation_task_handle_ = nullptr;
 
 

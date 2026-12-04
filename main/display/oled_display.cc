@@ -1,10 +1,13 @@
 #include "oled_display.h"
+#include "application.h"  // [big_clock] standby clock needs the device state
 #include "assets/lang_config.h"
 #include "lvgl_font.h"
 #include "lvgl_theme.h"
 #include "settings.h"
 
 #include <algorithm>
+#include <cstdio>
+#include <ctime>
 #include <string>
 
 #include <esp_err.h>
@@ -19,6 +22,9 @@ LV_FONT_DECLARE(BUILTIN_TEXT_FONT);
 LV_FONT_DECLARE(BUILTIN_ICON_FONT);
 LV_FONT_DECLARE(font_material_symbols_30_1);
 LV_FONT_DECLARE(font_noto_emoji_30_1);
+// [big_clock] 30 px Noto Sans: digits only need ~68 px at this size, which
+// still fits the 96 px strip left of the 32 px emotion icon on a 128x32 panel.
+LV_FONT_DECLARE(font_noto_sans_basic_30_4);
 
 OledDisplay::OledDisplay(esp_lcd_panel_io_handle_t panel_io, esp_lcd_panel_handle_t panel,
                          int width, int height, bool mirror_x, bool mirror_y)
@@ -408,10 +414,112 @@ void OledDisplay::SetupUI_128x32() {
     lv_obj_set_style_anim(chat_message_label_, &a, LV_PART_MAIN);
     lv_obj_set_style_anim_duration(chat_message_label_, lv_anim_speed_clamped(60, 300, 60000),
                                    LV_PART_MAIN);
+
+    /* [big_clock] Standby clock overlay.
+       Sits directly on the screen (not inside the 16 px status bar) so the
+       30 px glyphs are not clipped; it covers the icon strip while visible and
+       the status bar widgets are hidden meanwhile. */
+    clock_label_ = lv_label_create(screen);
+    lv_obj_set_style_text_font(clock_label_, &font_noto_sans_basic_30_4, 0);
+    lv_obj_set_style_pad_all(clock_label_, 0, 0);
+    lv_obj_set_width(clock_label_, width_ - 32);
+    lv_obj_set_style_text_align(clock_label_, LV_TEXT_ALIGN_CENTER, 0);
+    lv_label_set_long_mode(clock_label_, LV_LABEL_LONG_CLIP);
+    lv_label_set_text(clock_label_, "");
+    // Centre inside the 96 px area right of the emotion icon. This font is
+    // 30 px with a 43 px line box (30 ascent / 13 descent), so the glyphs sit
+    // 2 px above the optical centre unless the box is pushed down.
+    lv_obj_align(clock_label_, LV_ALIGN_CENTER, 16, 2);
+    lv_obj_add_flag(clock_label_, LV_OBJ_FLAG_HIDDEN);
 }
 
-bool OledDisplay::SetEmotion(const char* emotion) {
-    auto lvgl_theme = static_cast<LvglTheme*>(current_theme_);
+void OledDisplay::ClearChatMessages() {
+    // Display::ClearChatMessages() is a no-op by default, so without this
+    // override the last recognised sentence stayed on screen after listening
+    // timed out and collided with the standby clock.
+    DisplayLockGuard lock(this);
+    if (chat_message_label_ != nullptr) {
+        lv_anim_delete(chat_message_label_, nullptr);
+        lv_label_set_text(chat_message_label_, "");
+    }
+    if (content_right_ != nullptr) {
+        lv_obj_add_flag(content_right_, LV_OBJ_FLAG_HIDDEN);
+    }
+}
+
+void OledDisplay::ShowClockOverlay(bool show) {
+    if (clock_label_ == nullptr || show == clock_visible_) {
+        return;
+    }
+    clock_visible_ = show;
+
+    // The clock uses the whole 32 px height, so the 16 px status row has to go,
+    // and any leftover subtitle would be printed straight through the digits.
+    lv_obj_t* status_widgets[] = {status_label_, notification_label_, mute_label_,
+                                  network_label_, battery_label_, chat_message_label_};
+    for (auto* widget : status_widgets) {
+        if (widget == nullptr) {
+            continue;
+        }
+        if (show) {
+            lv_obj_add_flag(widget, LV_OBJ_FLAG_HIDDEN);
+        } else {
+            lv_obj_remove_flag(widget, LV_OBJ_FLAG_HIDDEN);
+        }
+    }
+
+    if (show) {
+        // Belt and braces: the idle handler clears subtitles too, but it skips
+        // that when an error message is being kept on screen.
+        if (chat_message_label_ != nullptr) {
+            lv_anim_delete(chat_message_label_, nullptr);
+            lv_label_set_text(chat_message_label_, "");
+        }
+        lv_obj_remove_flag(clock_label_, LV_OBJ_FLAG_HIDDEN);
+    } else {
+        lv_obj_add_flag(clock_label_, LV_OBJ_FLAG_HIDDEN);
+    }
+}
+
+void OledDisplay::UpdateStandbyClock(bool update_all) {
+    // 128x64 panels keep the stock status-label clock.
+    if (clock_label_ == nullptr) {
+        LvglDisplay::UpdateStandbyClock(update_all);
+        return;
+    }
+
+    auto state = Application::GetInstance().GetDeviceState();
+    if (state != kDeviceStateIdle) {
+        DisplayLockGuard lock(this);
+        ShowClockOverlay(false);
+        last_displayed_clock_min_ = -1;
+        return;
+    }
+
+    time_t now = time(nullptr);
+    struct tm tm_now;
+    localtime_r(&now, &tm_now);
+    if (tm_now.tm_year < 2025 - 1900) {
+        // RTC not synced yet; leave the status label alone instead of
+        // painting a bogus 1970 timestamp.
+        return;
+    }
+
+    const int cur_min = tm_now.tm_hour * 60 + tm_now.tm_min;
+    if (!update_all && cur_min == last_displayed_clock_min_ && clock_visible_) {
+        return;
+    }
+    last_displayed_clock_min_ = cur_min;
+
+    char time_str[16];
+    snprintf(time_str, sizeof(time_str), "%02d:%02d", tm_now.tm_hour, tm_now.tm_min);
+
+    DisplayLockGuard lock(this);
+    lv_label_set_text(clock_label_, time_str);
+    ShowClockOverlay(true);
+}
+
+bool OledDisplay::SetEmotion(const char* emotion) {    auto lvgl_theme = static_cast<LvglTheme*>(current_theme_);
     const char* utf8 = noto_emoji_get_utf8(emotion);
     const lv_font_t* emotion_font = lvgl_theme->emoji_font()->font();
     if (utf8 == nullptr) {

@@ -301,6 +301,26 @@ void Application::Run() {
 
         if (bits & MAIN_EVENT_CLOCK_TICK) {
             clock_ticks_++;
+            // [listen_timeout] Wake word leaves the device parked in listening
+            // until the server ends the turn; on this board that can take a
+            // very long time. Close the window ourselves: 15 s without voice
+            // activity, hard cap 60 s in case the mic picks up steady noise.
+            if (GetDeviceState() == kDeviceStateListening) {
+                constexpr int kListenIdleTimeoutSec = 15;
+                constexpr int kListenMaxSeconds = 20;
+                listen_total_seconds_++;
+                if (audio_service_.IsVoiceDetected()) {
+                    listen_idle_seconds_ = 0;
+                } else {
+                    listen_idle_seconds_++;
+                }
+                if (listen_idle_seconds_ >= kListenIdleTimeoutSec ||
+                    listen_total_seconds_ >= kListenMaxSeconds) {
+                    ESP_LOGI(TAG, "Listening timeout: idle=%ds total=%ds, closing listening",
+                             listen_idle_seconds_, listen_total_seconds_);
+                    StopListening();
+                }
+            }
             auto display = Board::GetInstance().GetDisplay();
             display->UpdateStatusBar();
 
@@ -1037,6 +1057,9 @@ void Application::ContinueWakeWordInvoke(const std::string& wake_word) {
 void Application::HandleStateChangedEvent() {
     DeviceState new_state = state_machine_.GetState();
     clock_ticks_ = 0;
+    // [listen_timeout] Every state change restarts the listening countdown.
+    listen_idle_seconds_ = 0;
+    listen_total_seconds_ = 0;
     // Any state change invalidates a pending deferred listening start;
     // the Listening case below re-arms it when needed.
     pending_listening_start_ = false;
@@ -1069,6 +1092,7 @@ void Application::HandleStateChangedEvent() {
         case kDeviceStateListening:
             display->SetStatus(Lang::Strings::LISTENING);
             display->SetEmotion("neutral");
+            ESP_LOGI(TAG, "Listening window opened: auto-stop after 15s idle (max 20s)");
 
             // Make sure the audio processor is running
             if (play_popup_on_listening_ || !audio_service_.IsAudioProcessorRunning()) {
