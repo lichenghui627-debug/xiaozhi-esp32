@@ -29,6 +29,9 @@ constexpr const char* kKeyLastGreet = "last_greet";
 
 constexpr int kPollIntervalMs = 200;
 
+// 诊断心跳：每 10 秒一行电平快照。人坐着不动时也能判断传感器是否在输出。
+constexpr int64_t kReportIntervalUs = 10LL * 1000000LL;
+
 // 上电预热：HC-SR505 手册写 30-60 秒，取上限。
 constexpr int kWarmupSec = 60;
 
@@ -145,23 +148,34 @@ void PresenceGreeting::TickCallback(void* arg) {
 
 void PresenceGreeting::OnTick() {
     const int64_t now_us = NowUs();
+    // 先无条件采样：预热期间的波形也要看得见，否则"没反应"时无法区分
+    // "传感器没输出"和"平台把它当噪声丢了"。
+    const bool level = gpio_get_level(pin_) != 0;
 
     if (!warmup_done_) {
         if (now_us - start_us_ < static_cast<int64_t>(kWarmupSec) * 1000000LL) {
+            if (now_us - last_report_us_ >= kReportIntervalUs) {
+                last_report_us_ = now_us;
+                ESP_LOGI(TAG, "Warm-up %llds/%ds, level=%d",
+                         static_cast<long long>((now_us - start_us_) / 1000000LL), kWarmupSec,
+                         level ? 1 : 0);
+            }
             return;
         }
         warmup_done_ = true;
         // 预热结束时的电平当作基线，避免把预热期间残留的高电平当成一次到访。
-        last_level_ = gpio_get_level(pin_) != 0;
+        last_level_ = level;
         low_since_us_ = now_us;
         armed_ = false;
+        last_report_us_ = now_us;
         ESP_LOGI(TAG, "Warm-up done (%ds), level=%d. Waiting %ds of absence to arm.", kWarmupSec,
-                 last_level_, kRearmAbsenceSec);
+                 level ? 1 : 0, kRearmAbsenceSec);
         return;
     }
 
-    const bool level = gpio_get_level(pin_) != 0;
     if (level != last_level_) {
+        ESP_LOGI(TAG, "PIR level %d -> %d (armed=%d)", last_level_ ? 1 : 0, level ? 1 : 0,
+                 armed_ ? 1 : 0);
         last_level_ = level;
         if (level) {
             OnPresence();
@@ -175,6 +189,32 @@ void PresenceGreeting::OnTick() {
         armed_ = true;
         ESP_LOGI(TAG, "Re-armed after %ds of absence", kRearmAbsenceSec);
     }
+
+    // 心跳：坐着不动时也能从日志看出传感器到底有没有在输出，以及卡在哪一条规则。
+    if (now_us - last_report_us_ >= kReportIntervalUs) {
+        last_report_us_ = now_us;
+        ESP_LOGI(TAG, "Poll level=%d armed=%d cooldown=%llds state=%d", level ? 1 : 0,
+                 armed_ ? 1 : 0, static_cast<long long>(CooldownRemainingSec(now_us)),
+                 static_cast<int>(Application::GetInstance().GetDeviceState()));
+    }
+
+    // 手动测试挂起：等设备从聆听/说话回到空闲再补播，否则"打个招呼"永远被自己拦下。
+    if (pending_greet_ &&
+        Application::GetInstance().GetDeviceState() == kDeviceStateIdle) {
+        pending_greet_ = false;
+        const time_t now = time(nullptr);
+        if (now >= kMinSyncedEpoch) {
+            last_greet_epoch_ = static_cast<int64_t>(now);
+            PersistLastGreet(last_greet_epoch_);
+        }
+        last_greet_us_ = now_us;
+        const std::string_view sound = GreetingSound(pending_greet_hour_);
+        ESP_LOGI(TAG, "GreetNow playing (hour=%d)", pending_greet_hour_);
+        Application::GetInstance().Schedule([sound]() {
+            Application::GetInstance().PlaySound(sound);
+            ESP_LOGI(TAG, "GreetNow played");
+        });
+    }
 }
 
 void PresenceGreeting::OnPresence() {
@@ -182,26 +222,30 @@ void PresenceGreeting::OnPresence() {
 
     if (!armed_) {
         // 人还在场：这次跳变属于同一个人的连续动作，静默丢弃。
-        ESP_LOGD(TAG, "Motion ignored: not armed yet (presence already greeted)");
+        ESP_LOGI(TAG, "Motion ignored: not armed (already greeted this visit)");
         return;
     }
-    // 本次到访只问候一次：消费掉武装状态，必须重新满足 30 秒无感应才会再武装。
-    armed_ = false;
 
+    // 只有"用户确实关掉了/确实在冷却/确实是深夜"这三种情况才消费掉武装状态；
+    // 设备忙、时间没同步、撞上整点报时这类临时原因一律不消费，否则人站着不动
+    // 就再也不会产生上升沿，一次"刚好在忙"会把整次到访永久吃掉。
     if (!enabled_) {
+        armed_ = false;
         ESP_LOGI(TAG, "Skip: greeting disabled");
         return;
     }
 
     const int64_t cooldown_left = CooldownRemainingSec(now_us);
     if (cooldown_left > 0) {
+        armed_ = false;
         ESP_LOGI(TAG, "Skip: cooldown %llds left", static_cast<long long>(cooldown_left));
         return;
     }
 
     const time_t now = time(nullptr);
     if (now < kMinSyncedEpoch) {
-        ESP_LOGW(TAG, "Skip: time not synced (epoch=%lld)", static_cast<long long>(now));
+        ESP_LOGW(TAG, "Skip: time not synced (epoch=%lld), keeping armed",
+                 static_cast<long long>(now));
         return;
     }
 
@@ -211,19 +255,22 @@ void PresenceGreeting::OnPresence() {
     gmtime_r(&now, &tmv);
 
     if (InQuietHours(tmv.tm_hour)) {
+        armed_ = false;
         ESP_LOGI(TAG, "Skip: quiet hours (%02d:%02d)", tmv.tm_hour, tmv.tm_min);
         return;
     }
     if (tmv.tm_min == 0 && tmv.tm_sec < kChimeGuardSec) {
-        ESP_LOGI(TAG, "Skip: hourly chime window");
+        ESP_LOGI(TAG, "Skip: hourly chime window, keeping armed");
         return;
     }
     if (Application::GetInstance().GetDeviceState() != kDeviceStateIdle) {
-        ESP_LOGI(TAG, "Skip: device busy (state=%d)",
+        ESP_LOGI(TAG, "Skip: device busy (state=%d), keeping armed",
                  static_cast<int>(Application::GetInstance().GetDeviceState()));
         return;
     }
 
+    // 到这里才真正兑现这次到访：本次到访只问候一次，必须重新满足 30 秒无感应才再武装。
+    armed_ = false;
     last_greet_us_ = now_us;
     last_greet_epoch_ = static_cast<int64_t>(now);
     PersistLastGreet(last_greet_epoch_);
@@ -245,29 +292,16 @@ void PresenceGreeting::OnPresence() {
 }
 
 bool PresenceGreeting::GreetNow() {
-    if (Application::GetInstance().GetDeviceState() != kDeviceStateIdle) {
-        ESP_LOGW(TAG, "GreetNow rejected: device busy");
-        return false;
-    }
     const time_t now = time(nullptr);
     int hour = 12;
     if (now >= kMinSyncedEpoch) {
         struct tm tmv = {};
         gmtime_r(&now, &tmv);
         hour = tmv.tm_hour;
-        last_greet_epoch_ = static_cast<int64_t>(now);
-        PersistLastGreet(last_greet_epoch_);
     }
-    last_greet_us_ = NowUs();
-
-    const std::string_view sound = GreetingSound(hour);
-    Application::GetInstance().Schedule([sound]() {
-        if (Application::GetInstance().GetDeviceState() == kDeviceStateIdle) {
-            Application::GetInstance().PlaySound(sound);
-            ESP_LOGI(TAG, "GreetNow played");
-        }
-    });
-    ESP_LOGI(TAG, "GreetNow queued (hour=%d)", hour);
+    pending_greet_ = true;
+    pending_greet_hour_ = hour;
+    ESP_LOGI(TAG, "GreetNow queued (hour=%d), will play once idle", hour);
     return true;
 }
 

@@ -220,6 +220,18 @@ private:
                 status += " enabled=" + std::to_string(presence.enabled() ? 1 : 0);
                 return status;
             });
+
+        // [presence_greeting] 手动触发一次问候：用来单独验证播放通道，不依赖传感器。
+        mcp_server.AddTool(
+            "self.presence.greet_now",
+            "Say one greeting right now. Use this to test the speaker; it waits until the "
+            "device is idle before playing",
+            PropertyList(),
+            [](const PropertyList&) -> ReturnValue {
+                bool ok = PresenceGreeting::GetInstance().GreetNow();
+                return std::string(ok ? "greeting armed, will play once idle"
+                                      : "greeting rejected");
+            });
     }
 
 public:

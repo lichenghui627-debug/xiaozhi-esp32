@@ -30,7 +30,8 @@ public:
     bool enabled() const { return enabled_; }
     void SetEnabled(bool enabled);
 
-    // 调试用：立即问候一次，忽略冷却与静音时段（仍要求设备空闲）。
+    // 调试用：立即问候一次，忽略冷却与静音时段。
+    // 如果设备正忙（聆听/说话），会挂起到回到空闲再播，避免自己拦自己。
     bool GreetNow();
 
     bool sensor_high() const { return last_level_; }
@@ -62,6 +63,10 @@ private:
     int64_t low_since_us_ = 0;    // 本次连续低电平的起点
     int64_t last_greet_us_ = 0;   // 上次问候的单调时刻（本次运行内）
     int64_t last_greet_epoch_ = 0;  // 上次问候的墙钟时刻（跨重启，存 NVS）
+    int64_t last_report_us_ = 0;    // 上次心跳日志的时刻
+
+    bool pending_greet_ = false;  // 手动测试：等设备空闲后补播
+    int pending_greet_hour_ = 12;
 
     esp_timer_handle_t timer_ = nullptr;
 };
