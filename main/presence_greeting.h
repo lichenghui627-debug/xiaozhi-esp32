@@ -2,6 +2,7 @@
 #define PRESENCE_GREETING_H
 
 #include <driver/gpio.h>
+#include <esp_adc/adc_oneshot.h>
 #include <esp_timer.h>
 
 #include <cstdint>
@@ -53,6 +54,10 @@ private:
     void PersistLastGreet(int64_t epoch);
     int64_t CooldownRemainingSec(int64_t now_us) const;
 
+    // 诊断用：读引脚上的实际电压（mV），-1 表示 ADC 不可用。
+    // 数字量只能看出 0/1，看不出"悬空在 1 点几伏"或"卡在 4.xV"这类故障。
+    int ReadPinMillivolts();
+
     bool enabled_ = true;
     bool warmup_done_ = false;
     bool armed_ = false;
@@ -61,12 +66,20 @@ private:
 
     int64_t start_us_ = 0;        // 启动时刻（单调时钟）
     int64_t low_since_us_ = 0;    // 本次连续低电平的起点
+    int64_t high_since_us_ = 0;   // 本次高电平起点，0 表示当前处于低电平
     int64_t last_greet_us_ = 0;   // 上次问候的单调时刻（本次运行内）
     int64_t last_greet_epoch_ = 0;  // 上次问候的墙钟时刻（跨重启，存 NVS）
     int64_t last_report_us_ = 0;    // 上次心跳日志的时刻
 
+    bool pending_trigger_ = false;  // 已见到上升沿，正在等待去抖确认
     bool pending_greet_ = false;  // 手动测试：等设备空闲后补播
     int pending_greet_hour_ = 12;
+
+    // [diag] 引脚电压采样。GPIO1..10 对应 ADC1_CH0..CH9。
+    adc_oneshot_unit_handle_t adc_handle_ = nullptr;
+    adc_channel_t adc_channel_ = ADC_CHANNEL_0;
+    bool adc_ready_ = false;
+    gpio_config_t digital_cfg_ = {};  // 采样后用来把引脚恢复成数字输入
 
     esp_timer_handle_t timer_ = nullptr;
 };

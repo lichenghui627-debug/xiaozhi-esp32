@@ -6,6 +6,7 @@
 #include "settings.h"
 
 #include <driver/gpio.h>
+#include <esp_adc/adc_oneshot.h>
 #include <esp_log.h>
 #include <esp_timer.h>
 
@@ -28,6 +29,11 @@ constexpr const char* kKeyEnabled = "enabled";
 constexpr const char* kKeyLastGreet = "last_greet";
 
 constexpr int kPollIntervalMs = 200;
+
+// 上升沿去抖：真实感应时 HC-SR505 的输出会保持约 8 秒，
+// 而插拔杜邦线、共地抖动只会给出一个采样周期（200ms）的尖峰。
+// 要求高电平连续维持 600ms 才认作一次到访，避免接线动作白吃冷却。
+constexpr int kDebounceMs = 600;
 
 // 诊断心跳：每 10 秒一行电平快照。人坐着不动时也能判断传感器是否在输出。
 constexpr int64_t kReportIntervalUs = 10LL * 1000000LL;
@@ -108,6 +114,23 @@ bool PresenceGreeting::Initialize(gpio_num_t pin) {
     cfg.pull_down_en = GPIO_PULLDOWN_ENABLE;
     cfg.intr_type = GPIO_INTR_DISABLE;
     ESP_ERROR_CHECK(gpio_config(&cfg));
+    digital_cfg_ = cfg;
+
+    // [diag] 同一引脚再挂一路 ADC1，心跳里打印实际电压。
+    // 数字量只能看出 0/1；悬空漂移在 1.xV、模块没供电恒 0V、输出卡在 5V 这几种
+    // 故障在数字量上看起来完全一样，必须靠电压区分。
+    const int pin_num = static_cast<int>(pin_);
+    if (pin_num >= 1 && pin_num <= 10) {  // GPIO1..10 = ADC1_CH0..CH9
+        adc_oneshot_unit_init_cfg_t adc_init = {};
+        adc_init.unit_id = ADC_UNIT_1;
+        if (adc_oneshot_new_unit(&adc_init, &adc_handle_) == ESP_OK) {
+            adc_oneshot_chan_cfg_t chan = {};
+            chan.atten = ADC_ATTEN_DB_12;
+            chan.bitwidth = ADC_BITWIDTH_12;
+            adc_channel_ = static_cast<adc_channel_t>(pin_num - 1);
+            adc_ready_ = adc_oneshot_config_channel(adc_handle_, adc_channel_, &chan) == ESP_OK;
+        }
+    }
 
     Settings settings(kNvsNamespace, true);
     enabled_ = settings.GetBool(kKeyEnabled, true);
@@ -127,10 +150,26 @@ bool PresenceGreeting::Initialize(gpio_num_t pin) {
 
     ESP_LOGI(TAG,
              "PIR on GPIO%d, enabled=%d, warm-up %ds, re-arm after %ds absence, min gap %ds, "
-             "last greet epoch=%lld",
+             "last greet epoch=%lld, adc=%d",
              static_cast<int>(pin_), enabled_, kWarmupSec, kRearmAbsenceSec,
-             kMinGapSec, static_cast<long long>(last_greet_epoch_));
+             kMinGapSec, static_cast<long long>(last_greet_epoch_), adc_ready_ ? 1 : 0);
     return true;
+}
+
+int PresenceGreeting::ReadPinMillivolts() {
+    if (!adc_ready_) {
+        return -1;
+    }
+    int raw = 0;
+    const esp_err_t err = adc_oneshot_read(adc_handle_, adc_channel_, &raw);
+    // ADC 通道可能把 pin 切到模拟功能，读完立刻恢复数字输入，
+    // 否则下一次 gpio_get_level 会一直读到 0，把真实信号抹掉。
+    gpio_config(&digital_cfg_);
+    if (err != ESP_OK) {
+        return -1;
+    }
+    // 12 dB 衰减下满量程约 3100 mV。用来分辨"有没有信号"，不做精密测量。
+    return raw * 3100 / 4095;
 }
 
 void PresenceGreeting::SetEnabled(bool enabled) {
@@ -156,15 +195,17 @@ void PresenceGreeting::OnTick() {
         if (now_us - start_us_ < static_cast<int64_t>(kWarmupSec) * 1000000LL) {
             if (now_us - last_report_us_ >= kReportIntervalUs) {
                 last_report_us_ = now_us;
-                ESP_LOGI(TAG, "Warm-up %llds/%ds, level=%d",
+                ESP_LOGI(TAG, "Warm-up %llds/%ds, level=%d mv=%d",
                          static_cast<long long>((now_us - start_us_) / 1000000LL), kWarmupSec,
-                         level ? 1 : 0);
+                         level ? 1 : 0, ReadPinMillivolts());
             }
             return;
         }
         warmup_done_ = true;
         // 预热结束时的电平当作基线，避免把预热期间残留的高电平当成一次到访。
         last_level_ = level;
+        high_since_us_ = level ? now_us : 0;
+        pending_trigger_ = false;
         low_since_us_ = now_us;
         armed_ = false;
         last_report_us_ = now_us;
@@ -174,14 +215,33 @@ void PresenceGreeting::OnTick() {
     }
 
     if (level != last_level_) {
-        ESP_LOGI(TAG, "PIR level %d -> %d (armed=%d)", last_level_ ? 1 : 0, level ? 1 : 0,
-                 armed_ ? 1 : 0);
-        last_level_ = level;
         if (level) {
-            OnPresence();
+            // 上升沿先记下来，等去抖确认后再消费武装状态。
+            high_since_us_ = now_us;
+            pending_trigger_ = true;
+            ESP_LOGI(TAG, "PIR rise (debouncing %dms, armed=%d)", kDebounceMs, armed_ ? 1 : 0);
         } else {
+            // 高电平结束：太短的直接丢弃，不消耗武装、不写冷却。
+            const int64_t pulse_ms = high_since_us_ != 0 ? (now_us - high_since_us_) / 1000LL : 0;
+            if (pending_trigger_) {
+                ESP_LOGW(TAG, "PIR pulse %lldms < %dms, ignored as glitch",
+                         static_cast<long long>(pulse_ms), kDebounceMs);
+            } else {
+                ESP_LOGI(TAG, "PIR fall (held %lldms)", static_cast<long long>(pulse_ms));
+            }
+            high_since_us_ = 0;
+            pending_trigger_ = false;
             low_since_us_ = now_us;
         }
+        last_level_ = level;
+    }
+
+    // 去抖确认：高电平持续足够久，才认定是真实到访。
+    if (pending_trigger_ && high_since_us_ != 0 &&
+        now_us - high_since_us_ >= static_cast<int64_t>(kDebounceMs) * 1000LL) {
+        pending_trigger_ = false;
+        ESP_LOGI(TAG, "PIR rise confirmed after %dms", kDebounceMs);
+        OnPresence();
     }
 
     if (!level && !armed_ &&
@@ -193,8 +253,9 @@ void PresenceGreeting::OnTick() {
     // 心跳：坐着不动时也能从日志看出传感器到底有没有在输出，以及卡在哪一条规则。
     if (now_us - last_report_us_ >= kReportIntervalUs) {
         last_report_us_ = now_us;
-        ESP_LOGI(TAG, "Poll level=%d armed=%d cooldown=%llds state=%d", level ? 1 : 0,
-                 armed_ ? 1 : 0, static_cast<long long>(CooldownRemainingSec(now_us)),
+        ESP_LOGI(TAG, "Poll level=%d mv=%d armed=%d cooldown=%llds state=%d", level ? 1 : 0,
+                 ReadPinMillivolts(), armed_ ? 1 : 0,
+                 static_cast<long long>(CooldownRemainingSec(now_us)),
                  static_cast<int>(Application::GetInstance().GetDeviceState()));
     }
 
