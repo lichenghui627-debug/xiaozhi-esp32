@@ -23,8 +23,9 @@ class PresenceGreeting {
 public:
     static PresenceGreeting& GetInstance();
 
-    // 配置 GPIO、读取 NVS 配置并启动 200ms 轮询。引脚未定义时返回 false。
-    bool Initialize();
+    // 配置 GPIO、读取 NVS 配置并启动 200ms 轮询。
+    // 引脚由板级代码传入（本模块不 include 板级 config.h）；传 GPIO_NUM_NC 表示不启用。
+    bool Initialize(gpio_num_t pin = GPIO_NUM_NC);
 
     bool enabled() const { return enabled_; }
     void SetEnabled(bool enabled);
@@ -55,6 +56,7 @@ private:
     bool warmup_done_ = false;
     bool armed_ = false;
     bool last_level_ = false;
+    gpio_num_t pin_ = GPIO_NUM_NC;
 
     int64_t start_us_ = 0;        // 启动时刻（单调时钟）
     int64_t low_since_us_ = 0;    // 本次连续低电平的起点

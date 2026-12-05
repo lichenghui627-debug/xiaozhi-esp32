@@ -233,7 +233,7 @@ public:
         InitializeButtons();
         InitializeTools();
         // [presence_greeting] PIR 轮询从这里开始计时，所以 60 秒预热从开机算起。
-        PresenceGreeting::GetInstance().Initialize();
+        PresenceGreeting::GetInstance().Initialize(PRESENCE_PIR_GPIO);
     }
 
     virtual Led* GetLed() override {

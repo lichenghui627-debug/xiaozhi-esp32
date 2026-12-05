@@ -21,11 +21,6 @@
 
 #define TAG "PresenceGreeting"
 
-#ifndef PRESENCE_PIR_GPIO
-// 板级 config.h 没有定义就视为未接传感器，模块整体不启用。
-#define PRESENCE_PIR_GPIO GPIO_NUM_NC
-#endif
-
 namespace {
 
 constexpr const char* kNvsNamespace = "presence";
@@ -92,17 +87,18 @@ PresenceGreeting::~PresenceGreeting() {
     }
 }
 
-bool PresenceGreeting::Initialize() {
-    if (PRESENCE_PIR_GPIO == GPIO_NUM_NC) {
+bool PresenceGreeting::Initialize(gpio_num_t pin) {
+    if (pin == GPIO_NUM_NC) {
         ESP_LOGI(TAG, "No PIR pin defined for this board, presence greeting disabled");
         return false;
     }
     if (timer_ != nullptr) {
         return true;
     }
+    pin_ = pin;
 
     gpio_config_t cfg = {};
-    cfg.pin_bit_mask = 1ULL << PRESENCE_PIR_GPIO;
+    cfg.pin_bit_mask = 1ULL << static_cast<int>(pin_);
     cfg.mode = GPIO_MODE_INPUT;
     cfg.pull_up_en = GPIO_PULLUP_DISABLE;
     // 模块输出是推挽的，下拉只是为了上电瞬间悬空时不误判为有人。
@@ -129,7 +125,7 @@ bool PresenceGreeting::Initialize() {
     ESP_LOGI(TAG,
              "PIR on GPIO%d, enabled=%d, warm-up %ds, re-arm after %ds absence, min gap %ds, "
              "last greet epoch=%lld",
-             static_cast<int>(PRESENCE_PIR_GPIO), enabled_, kWarmupSec, kRearmAbsenceSec,
+             static_cast<int>(pin_), enabled_, kWarmupSec, kRearmAbsenceSec,
              kMinGapSec, static_cast<long long>(last_greet_epoch_));
     return true;
 }
@@ -156,7 +152,7 @@ void PresenceGreeting::OnTick() {
         }
         warmup_done_ = true;
         // 预热结束时的电平当作基线，避免把预热期间残留的高电平当成一次到访。
-        last_level_ = gpio_get_level(PRESENCE_PIR_GPIO) != 0;
+        last_level_ = gpio_get_level(pin_) != 0;
         low_since_us_ = now_us;
         armed_ = false;
         ESP_LOGI(TAG, "Warm-up done (%ds), level=%d. Waiting %ds of absence to arm.", kWarmupSec,
@@ -164,7 +160,7 @@ void PresenceGreeting::OnTick() {
         return;
     }
 
-    const bool level = gpio_get_level(PRESENCE_PIR_GPIO) != 0;
+    const bool level = gpio_get_level(pin_) != 0;
     if (level != last_level_) {
         last_level_ = level;
         if (level) {
