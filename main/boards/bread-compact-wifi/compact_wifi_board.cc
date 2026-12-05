@@ -196,42 +196,11 @@ private:
                 return now_text;
             });
 
-        // [presence_greeting] 人体感应问候的开关与状态查询
-        mcp_server.AddTool(
-            "self.presence.set_enabled",
-            "Enable or disable the presence greeting (greets when someone walks up)",
-            PropertyList({Property("enabled", kPropertyTypeBoolean)}),
-            [](const PropertyList& properties) -> ReturnValue {
-                bool on = properties["enabled"].value<bool>();
-                PresenceGreeting::GetInstance().SetEnabled(on);
-                return on;
-            });
-
-        mcp_server.AddTool(
-            "self.presence.status",
-            "Get presence sensor status: sensor level, armed state, warm-up and cooldown",
-            PropertyList(),
-            [](const PropertyList&) -> ReturnValue {
-                auto& presence = PresenceGreeting::GetInstance();
-                std::string status = presence.sensor_high() ? "sensor=high" : "sensor=low";
-                status += " armed=" + std::to_string(presence.armed() ? 1 : 0);
-                status += " warmup_done=" + std::to_string(presence.warmed_up() ? 1 : 0);
-                status += " ready_in=" + std::to_string(presence.seconds_until_ready()) + "s";
-                status += " enabled=" + std::to_string(presence.enabled() ? 1 : 0);
-                return status;
-            });
-
-        // [presence_greeting] 手动触发一次问候：用来单独验证播放通道，不依赖传感器。
-        mcp_server.AddTool(
-            "self.presence.greet_now",
-            "Say one greeting right now. Use this to test the speaker; it waits until the "
-            "device is idle before playing",
-            PropertyList(),
-            [](const PropertyList&) -> ReturnValue {
-                bool ok = PresenceGreeting::GetInstance().GreetNow();
-                return std::string(ok ? "greeting armed, will play once idle"
-                                      : "greeting rejected");
-            });
+        // [presence_greeting] 已停用：HC-SR505 实物经 ADC 采样确认 OUT 恒定悬空
+        // （拔插电源也无上电脉冲），属硬件层故障，与固件无关。代码保留在
+        // main/presence_greeting.* 里，换 LD2410 这类能输出"运动/静止"的雷达时
+        // 把 config.h 的 PRESENCE_PIR_GPIO 指到新引脚、并在构造函数里恢复
+        // Initialize() 与这三段 MCP 注册即可。
     }
 
 public:
@@ -244,7 +213,9 @@ public:
         InitializeSsd1306Display();
         InitializeButtons();
         InitializeTools();
-        // [presence_greeting] PIR 轮询从这里开始计时，所以 60 秒预热从开机算起。
+        // [presence_greeting] config.h 里 PRESENCE_PIR_GPIO 已设为 GPIO_NUM_NC，
+        // 所以这一行是空操作：不建定时器、不读引脚，只打一行 disabled 日志。
+        // 换雷达恢复时：把宏改成新引脚号，再把 InitializeTools() 里那三段 MCP 加回。
         PresenceGreeting::GetInstance().Initialize(PRESENCE_PIR_GPIO);
     }
 

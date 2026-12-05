@@ -56,8 +56,11 @@
 // A MCP Test: Control a lamp
 #define LAMP_GPIO GPIO_NUM_18
 
-// [presence_greeting] HC-SR505 人体红外感应：VCC→5V，GND→GND，OUT→GPIO10
-// 高电平有效。接之前先用万用表量 OUT 对 GND，超过 3.6V 必须加分压/电平转换。
-#define PRESENCE_PIR_GPIO GPIO_NUM_10
+// [presence_greeting] 人体红外感应已停用（2026-12-05）。
+// 原接线方案：HC-SR505，VCC→5V，GND→GND，OUT→GPIO10，高电平有效。
+// 停用原因：实物 OUT 经 ADC 实测恒为悬空漂移（21–358 mV），拔插电源也无上电脉冲，
+// 判定为模块侧硬件故障，与固件无关。代码仍保留在 main/presence_greeting.*。
+// 换 LD2410 等毫米波雷达时改回具体引脚即可（GPIO10 依然空闲、未被占用）。
+#define PRESENCE_PIR_GPIO GPIO_NUM_NC
 
 #endif // _BOARD_CONFIG_H_
