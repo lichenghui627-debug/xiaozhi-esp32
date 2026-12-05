@@ -8,6 +8,7 @@
 #include "mcp_server.h"
 #include "lamp_controller.h"
 #include "hourly_chime.h"  // [hourly_chime]
+#include "presence_greeting.h"  // [presence_greeting]
 #include "led/single_led.h"
 #include "assets/lang_config.h"
 
@@ -194,6 +195,31 @@ private:
                 }
                 return now_text;
             });
+
+        // [presence_greeting] 人体感应问候的开关与状态查询
+        mcp_server.AddTool(
+            "self.presence.set_enabled",
+            "Enable or disable the presence greeting (greets when someone walks up)",
+            PropertyList({Property("enabled", kPropertyTypeBoolean)}),
+            [](const PropertyList& properties) -> ReturnValue {
+                bool on = properties["enabled"].value<bool>();
+                PresenceGreeting::GetInstance().SetEnabled(on);
+                return on;
+            });
+
+        mcp_server.AddTool(
+            "self.presence.status",
+            "Get presence sensor status: sensor level, armed state, warm-up and cooldown",
+            PropertyList(),
+            [](const PropertyList&) -> ReturnValue {
+                auto& presence = PresenceGreeting::GetInstance();
+                std::string status = presence.sensor_high() ? "sensor=high" : "sensor=low";
+                status += " armed=" + std::to_string(presence.armed() ? 1 : 0);
+                status += " warmup_done=" + std::to_string(presence.warmed_up() ? 1 : 0);
+                status += " ready_in=" + std::to_string(presence.seconds_until_ready()) + "s";
+                status += " enabled=" + std::to_string(presence.enabled() ? 1 : 0);
+                return status;
+            });
     }
 
 public:
@@ -206,6 +232,8 @@ public:
         InitializeSsd1306Display();
         InitializeButtons();
         InitializeTools();
+        // [presence_greeting] PIR 轮询从这里开始计时，所以 60 秒预热从开机算起。
+        PresenceGreeting::GetInstance().Initialize();
     }
 
     virtual Led* GetLed() override {

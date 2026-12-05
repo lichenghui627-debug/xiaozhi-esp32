@@ -56,4 +56,8 @@
 // A MCP Test: Control a lamp
 #define LAMP_GPIO GPIO_NUM_18
 
+// [presence_greeting] HC-SR505 人体红外感应：VCC→5V，GND→GND，OUT→GPIO10
+// 高电平有效。接之前先用万用表量 OUT 对 GND，超过 3.6V 必须加分压/电平转换。
+#define PRESENCE_PIR_GPIO GPIO_NUM_10
+
 #endif // _BOARD_CONFIG_H_

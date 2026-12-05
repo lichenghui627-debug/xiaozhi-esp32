@@ -39,6 +39,7 @@ set(SOURCES "audio/audio_codec.cc"
             "ota.cc"
             "settings.cc"
             "hourly_chime.cc"  # [hourly_chime]
+            "presence_greeting.cc"  # [presence_greeting]
             "device_state_machine.cc"
             "assets.cc"
             "main.cc"

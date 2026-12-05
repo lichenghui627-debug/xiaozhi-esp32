@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""生成 24 段小时播报语音，供 hourly_chime 在本地播放。
+"""生成 24 段小时播报语音 + 3 段人体感应问候语，供固件在本地播放。
 
 为什么在 CI 里生成：
   固件本身没有 TTS 能力，机器上没有 ffmpeg 时也无法在本地转码。构建容器里
@@ -20,6 +20,14 @@ import sys
 import tempfile
 
 CN_DIGITS = ["零", "一", "二", "三", "四", "五", "六", "七", "八", "九"]
+
+# 人体感应问候语：文件名 greet_*.ogg 会让 gen_lang.py 生成 OGG_GREET_* 符号，
+# 由 presence_greeting.cc 按时间段选用。改文案只需动这里。
+GREETINGS = {
+    "greet_morning": "早上好呀，我在呢",
+    "greet_afternoon": "下午好呀，我在呢",
+    "greet_evening": "晚上好呀，我在呢",
+}
 
 OUT_DIR = os.path.join("main", "assets", "locales", "zh-CN")
 # 采样率 16k、单声道、60ms 帧：与固件 opus 解码器的期望参数一致，
@@ -128,10 +136,28 @@ async def main() -> int:
                 sys.exit(f"chime_{hour}.ogg 只有 {size} 字节，转码可疑")
             print(f"  {hour:02d}  {text:<8} {size:>6} bytes", flush=True)
 
+        # 人体感应问候语
+        for name, text in GREETINGS.items():
+            mp3 = os.path.join(tmp, f"{name}.mp3")
+            ogg = os.path.join(OUT_DIR, f"{name}.ogg")
+            await synth(text, mp3, args.voice)
+            encode(ffmpeg, encode_args, mp3, ogg)
+            size = os.path.getsize(ogg)
+            if size < 800:
+                sys.exit(f"{name}.ogg 只有 {size} 字节，转码可疑")
+            print(f"  {name:<16} {text:<10} {size:>6} bytes", flush=True)
+
     total = sum(
         os.path.getsize(os.path.join(OUT_DIR, f"chime_{h}.ogg")) for h in range(24)
     )
-    print(f"完成：24 段，共 {total / 1024:.1f} KB", flush=True)
+    greet_total = sum(
+        os.path.getsize(os.path.join(OUT_DIR, f"{name}.ogg")) for name in GREETINGS
+    )
+    print(
+        f"完成：24 段整点 + {len(GREETINGS)} 段问候，"
+        f"共 {(total + greet_total) / 1024:.1f} KB",
+        flush=True,
+    )
     return 0
 
 

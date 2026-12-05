@@ -1,0 +1,67 @@
+#ifndef PRESENCE_GREETING_H
+#define PRESENCE_GREETING_H
+
+#include <driver/gpio.h>
+#include <esp_timer.h>
+
+#include <cstdint>
+
+// 人体感应问候（HC-SR505 一类 PIR 传感器 + 本地语音）
+//
+// 行为约定：
+//  1) 上电预热 60 秒。PIR 模块刚上电时输出全是噪声，不屏蔽会在开机时自己跟
+//     自己打招呼。预热从 ESP32 启动开始计（保守：ESP32 重启也重新屏蔽一分钟）。
+//  2) 只有"无感应持续 30 秒"之后才重新武装（armed）。人一直在场时输出会反复
+//     跳变，但 armed 只在上升沿被消费一次，所以不会连续唤醒。
+//  3) 两次招呼之间至少隔 5 分钟（最小间隔）。PIR 只能测运动，人坐着不动
+//     30 秒就会被误判为"离开"，这道保险用来兜住误判。
+//  4) 复用整点报时的静音时段：静音时段内只记日志不出声。
+//  5) 冷却时间写入 NVS，重启后仍然生效，避免"重启就来一句"。
+//
+// 播放走 Application::PlaySound（内嵌 ogg），不联网、不进入聆听、不碰状态机。
+class PresenceGreeting {
+public:
+    static PresenceGreeting& GetInstance();
+
+    // 配置 GPIO、读取 NVS 配置并启动 200ms 轮询。引脚未定义时返回 false。
+    bool Initialize();
+
+    bool enabled() const { return enabled_; }
+    void SetEnabled(bool enabled);
+
+    // 调试用：立即问候一次，忽略冷却与静音时段（仍要求设备空闲）。
+    bool GreetNow();
+
+    bool sensor_high() const { return last_level_; }
+    bool armed() const { return armed_; }
+    bool warmed_up() const { return warmup_done_; }
+    // 距离下次可以问候还有多少秒；返回 0 表示冷却已过。
+    int seconds_until_ready() const;
+
+private:
+    PresenceGreeting() = default;
+    ~PresenceGreeting();
+    PresenceGreeting(const PresenceGreeting&) = delete;
+    PresenceGreeting& operator=(const PresenceGreeting&) = delete;
+
+    static void TickCallback(void* arg);
+    void OnTick();
+    void OnPresence();
+
+    void PersistLastGreet(int64_t epoch);
+    int64_t CooldownRemainingSec(int64_t now_us) const;
+
+    bool enabled_ = true;
+    bool warmup_done_ = false;
+    bool armed_ = false;
+    bool last_level_ = false;
+
+    int64_t start_us_ = 0;        // 启动时刻（单调时钟）
+    int64_t low_since_us_ = 0;    // 本次连续低电平的起点
+    int64_t last_greet_us_ = 0;   // 上次问候的单调时刻（本次运行内）
+    int64_t last_greet_epoch_ = 0;  // 上次问候的墙钟时刻（跨重启，存 NVS）
+
+    esp_timer_handle_t timer_ = nullptr;
+};
+
+#endif  // PRESENCE_GREETING_H
