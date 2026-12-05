@@ -1,4 +1,6 @@
 #include "application.h"
+#include "hourly_chime.h"  // [hourly_chime]
+#include "head_motion.h"  // [head_motion]
 #include "assets.h"
 #include "assets/lang_config.h"
 #include "audio_codec.h"
@@ -188,6 +190,9 @@ void Application::Initialize() {
     // Start network asynchronously
     board.StartNetwork();
 
+    // [hourly_chime] 整点报时。定时器立即启动，时间未同步时会自动保持静默。
+    HourlyChime::GetInstance().Initialize();
+
     // Update the status bar immediately to show the network state
     display->UpdateStatusBar(true);
 }
@@ -283,6 +288,22 @@ void Application::Run() {
             if (GetDeviceState() == kDeviceStateListening) {
                 auto led = Board::GetInstance().GetLed();
                 led->OnStateChanged();
+                // [head_motion] "等 AI 回复"窗口 = 用户说过话、现在又静下来。
+                // 设备侧 VAD 的落沿比服务器回包早得多，正好拿来当思考动作的起点；
+                // 用户再一开口（上升沿）立刻收回，不在人说话时自顾自思考。
+                //
+                // 实测 VAD 会在 200ms 级别抖：TTS 尾音、桌面噪声都会制造假上升沿。
+                // 所以只承认"持续 >= 350ms 的说话"，其余一律当噪声丢掉。
+                constexpr int64_t kVadMinSpeechMs = 350;
+                const bool voice = audio_service_.IsVoiceDetected();
+                const int64_t now_ms = esp_timer_get_time() / 1000;
+                if (voice) {
+                    vad_rise_ms_ = now_ms;
+                    HeadMotion::GetInstance().OnThinkingCancel();
+                } else if (vad_rise_ms_ > 0 && now_ms - vad_rise_ms_ >= kVadMinSpeechMs) {
+                    listening_voice_seen_ = true;
+                    HeadMotion::GetInstance().OnThinking();
+                }
             }
         }
 
@@ -297,6 +318,26 @@ void Application::Run() {
 
         if (bits & MAIN_EVENT_CLOCK_TICK) {
             clock_ticks_++;
+            // [listen_timeout] Wake word leaves the device parked in listening
+            // until the server ends the turn; on this board that can take a
+            // very long time. Close the window ourselves: 15 s without voice
+            // activity, hard cap 60 s in case the mic picks up steady noise.
+            if (GetDeviceState() == kDeviceStateListening) {
+                constexpr int kListenIdleTimeoutSec = 15;
+                constexpr int kListenMaxSeconds = 20;
+                listen_total_seconds_++;
+                if (audio_service_.IsVoiceDetected()) {
+                    listen_idle_seconds_ = 0;
+                } else {
+                    listen_idle_seconds_++;
+                }
+                if (listen_idle_seconds_ >= kListenIdleTimeoutSec ||
+                    listen_total_seconds_ >= kListenMaxSeconds) {
+                    ESP_LOGI(TAG, "Listening timeout: idle=%ds total=%ds, closing listening",
+                             listen_idle_seconds_, listen_total_seconds_);
+                    StopListening();
+                }
+            }
             auto display = Board::GetInstance().GetDisplay();
             display->UpdateStatusBar();
 
@@ -688,6 +729,15 @@ void Application::InitializeProtocol() {
                               glyphs = std::move(glyphs), bpp]() {
                         display->AddTextGlyphs(glyphs, bpp);
                         display->SetChatMessage("assistant", message.c_str());
+                        // [head_motion] 每句字幕是一个节奏锚点：按字数估算这句会被念多久，
+                        // 交给动作引擎排布 1~3 次轻微动作，句与句之间由间隔限制兜底。
+                        int chars = 0;
+                        for (char c : message) {
+                            if ((static_cast<unsigned char>(c) & 0xC0) != 0x80) {
+                                chars++;
+                            }
+                        }
+                        HeadMotion::GetInstance().OnSentenceStart(chars);
                     });
                 }
             }
@@ -1033,6 +1083,9 @@ void Application::ContinueWakeWordInvoke(const std::string& wake_word) {
 void Application::HandleStateChangedEvent() {
     DeviceState new_state = state_machine_.GetState();
     clock_ticks_ = 0;
+    // [listen_timeout] Every state change restarts the listening countdown.
+    listen_idle_seconds_ = 0;
+    listen_total_seconds_ = 0;
     // Any state change invalidates a pending deferred listening start;
     // the Listening case below re-arms it when needed.
     pending_listening_start_ = false;
@@ -1056,6 +1109,9 @@ void Application::HandleStateChangedEvent() {
             }
             audio_service_.EnableVoiceProcessing(false);
             audio_service_.EnableWakeWordDetection(true);
+            // [head_motion] 空闲：停止一切节拍、平滑归中并保持静止
+            wake_nod_pending_ = false;
+            HeadMotion::GetInstance().OnIdle();
             break;
         case kDeviceStateConnecting:
             display->SetStatus(Lang::Strings::CONNECTING);
@@ -1065,6 +1121,17 @@ void Application::HandleStateChangedEvent() {
         case kDeviceStateListening:
             display->SetStatus(Lang::Strings::LISTENING);
             display->SetEmotion("neutral");
+            ESP_LOGI(TAG, "Listening window opened: auto-stop after 15s idle (max 20s)");
+
+            // [head_motion] 真正开始听了才点头，这样动作和"轮到你了"是对齐的。
+            // TTS 结束自动回到 listening 的路径不会置位这个标志，所以不会重复点头。
+            HeadMotion::GetInstance().OnQuiet();
+            listening_voice_seen_ = false;
+            vad_rise_ms_ = 0;
+            if (wake_nod_pending_) {
+                wake_nod_pending_ = false;
+                HeadMotion::GetInstance().OnWake();
+            }
 
             // Make sure the audio processor is running
             if (play_popup_on_listening_ || !audio_service_.IsAudioProcessorRunning()) {
@@ -1084,6 +1151,11 @@ void Application::HandleStateChangedEvent() {
         case kDeviceStateSpeaking:
             display->SetStatus(Lang::Strings::SPEAKING);
 
+            // [head_motion] 说话阶段只打开"节拍窗口"，实际动作由每句字幕驱动，
+            // 没有字幕就没有动作，避免压低频自激式的持续抖动。
+            wake_nod_pending_ = false;
+            HeadMotion::GetInstance().OnSpeakingStart();
+
             if (listening_mode_ != kListeningModeRealtime) {
                 audio_service_.EnableVoiceProcessing(false);
                 // Only AFE wake word can be detected in speaking mode
@@ -1095,6 +1167,7 @@ void Application::HandleStateChangedEvent() {
             display->SetStatus(Lang::Strings::SPEAKING);
             audio_service_.EnableVoiceProcessing(false);
             audio_service_.EnableWakeWordDetection(audio_service_.IsAfeWakeWord());
+            HeadMotion::GetInstance().OnQuiet();  // [head_motion] 播通知时保持不动
             break;
         case kDeviceStateWifiConfiguring:
             audio_service_.EnableVoiceProcessing(false);
@@ -1288,7 +1361,17 @@ void Application::AbortSpeaking(AbortReason reason) {
 
 void Application::SetListeningMode(ListeningMode mode) {
     listening_mode_ = mode;
-    SetDeviceState(kDeviceStateListening);
+    // [head_motion] 所有"用户主动要求开始听"的入口都会走这里（唤醒词、按键、MCP）。
+    // 已经在 listening 时 TransitionTo 是空操作、不会派发 STATE_CHANGED，
+    // 但用户又唤了一次，所以这里直接补一次点头。
+    if (GetDeviceState() == kDeviceStateListening) {
+        HeadMotion::GetInstance().OnWake();
+        return;
+    }
+    wake_nod_pending_ = true;
+    if (!SetDeviceState(kDeviceStateListening)) {
+        wake_nod_pending_ = false;
+    }
 }
 
 ListeningMode Application::GetDefaultListeningMode() const {
@@ -1422,6 +1505,44 @@ bool Application::CanEnterSleepMode() {
 
 void Application::RegisterMcpBroadcastCallback(std::function<void(const std::string&)> callback) {
     mcp_broadcast_callback_ = std::move(callback);
+}
+
+// [hourly_chime]
+bool Application::EnsureAudioChannel() {
+    if (protocol_ == nullptr) {
+        return false;
+    }
+    if (protocol_->IsAudioChannelOpened()) {
+        // 通道已开但仍停在 connecting 时会话无法推进，这里补一次状态归位
+        if (GetDeviceState() == kDeviceStateConnecting) {
+            SetListeningMode(GetDefaultListeningMode());
+        }
+        return true;
+    }
+    SetDeviceState(kDeviceStateConnecting);
+
+    // 与唤醒词流程保持一致：连接前切性能模式，降低首包延迟
+    Board::GetInstance().SetPowerSaveLevel(PowerSaveLevel::PERFORMANCE);
+
+    if (!protocol_->OpenAudioChannel()) {
+        SetDeviceState(kDeviceStateIdle);
+        return false;
+    }
+
+    // 关键：状态机只允许 connecting -> listening，不允许 connecting -> speaking。
+    // 少了这一步，服务器推 TTS 时会被判定为非法转换并丢弃，表现为"报了但不出声"。
+    SetListeningMode(GetDefaultListeningMode());
+    return true;
+}
+
+// [hourly_chime]
+bool Application::InjectUserText(const std::string& text) {
+    if (protocol_ == nullptr || !protocol_->IsAudioChannelOpened()) {
+        return false;
+    }
+    protocol_->SendUserText(text);
+    ESP_LOGI(TAG, "Inject user text: %s", text.c_str());
+    return true;
 }
 
 void Application::SendMcpMessage(const std::string& payload) {
