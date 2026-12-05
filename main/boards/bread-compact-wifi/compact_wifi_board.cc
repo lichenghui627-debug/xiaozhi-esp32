@@ -7,6 +7,9 @@
 #include "config.h"
 #include "mcp_server.h"
 #include "lamp_controller.h"
+#include "hourly_chime.h"  // [hourly_chime]
+#include "presence_greeting.h"  // [presence_greeting]
+#include "head_motion.h"  // [head_motion]
 #include "led/single_led.h"
 #include "assets/lang_config.h"
 
@@ -150,6 +153,78 @@ private:
     // 物联网初始化，逐步迁移到 MCP 协议
     void InitializeTools() {
         static LampController lamp(LAMP_GPIO);
+
+        // [hourly_chime] 整点报时的语音开关与静音时段，同时供 MCP 调用
+        auto& mcp_server = McpServer::GetInstance();
+        mcp_server.AddTool(
+            "self.chime.set_enabled",
+            "Enable or disable the hourly time announcement",
+            PropertyList({Property("enabled", kPropertyTypeBoolean)}),
+            [](const PropertyList& properties) -> ReturnValue {
+                bool on = properties["enabled"].value<bool>();
+                HourlyChime::GetInstance().SetEnabled(on);
+                return on;
+            });
+
+        mcp_server.AddTool(
+            "self.chime.set_quiet_hours",
+            "Set quiet hours for the hourly chime, 24h clock, end is exclusive",
+            PropertyList({Property("start_hour", kPropertyTypeInteger, 23, 0, 23),
+                           Property("end_hour", kPropertyTypeInteger, 7, 0, 23)}),
+            [](const PropertyList& properties) -> ReturnValue {
+                int start = properties["start_hour"].value<int>();
+                int end = properties["end_hour"].value<int>();
+                HourlyChime::GetInstance().SetQuietHours(start, end);
+                return true;
+            });
+
+        mcp_server.AddTool(
+            "self.chime.now",
+            "Get the current local time as HH:MM. Returns the time text so you can phrase "
+            "the reply yourself; when the device is idle it also announces the time aloud.",
+            PropertyList(),
+            [](const PropertyList&) -> ReturnValue {
+                auto& chime = HourlyChime::GetInstance();
+                if (!chime.IsTimeSynced()) {
+                    return std::string("time_not_synced");
+                }
+                std::string now_text = chime.TimeString();
+                // 空闲态才主动播报；正在回复用户时只把时间交给模型措辞，
+                // 避免在 speaking 状态下打断自己的 TTS 而触发非法状态转换。
+                if (Application::GetInstance().GetDeviceState() == kDeviceStateIdle) {
+                    chime.ChimeNow();
+                }
+                return now_text;
+            });
+
+        // [head_motion] 云台调试与开关。接线完成后先用 self.head.test 扫一遍行程，
+        // 确认点头方向；如果方向反了，把 main/head_motion.cc 顶部的 HEAD_PITCH_NOD_SIGN
+        // 改成 1（那个文件里有详细说明，别改 config.h，模块那边读不到）。
+        mcp_server.AddTool(
+            "self.head.test",
+            "Sweep the pan-tilt head slowly (left, right, slight nod) and return to center. "
+            "Use this to verify servo wiring and nod direction.",
+            PropertyList(),
+            [](const PropertyList&) -> ReturnValue {
+                HeadMotion::GetInstance().SelfTest();
+                return true;
+            });
+
+        mcp_server.AddTool(
+            "self.head.set_enabled",
+            "Enable or disable the pan-tilt head. When disabled the head is parked at center",
+            PropertyList({Property("enabled", kPropertyTypeBoolean)}),
+            [](const PropertyList& properties) -> ReturnValue {
+                bool on = properties["enabled"].value<bool>();
+                HeadMotion::GetInstance().SetEnabled(on);
+                return on;
+            });
+
+        // [presence_greeting] 已停用：HC-SR505 实物经 ADC 采样确认 OUT 恒定悬空
+        // （拔插电源也无上电脉冲），属硬件层故障，与固件无关。代码保留在
+        // main/presence_greeting.* 里，换 LD2410 这类能输出"运动/静止"的雷达时
+        // 把 config.h 的 PRESENCE_PIR_GPIO 指到新引脚、并在构造函数里恢复
+        // Initialize() 与这三段 MCP 注册即可。
     }
 
 public:
@@ -162,6 +237,13 @@ public:
         InitializeSsd1306Display();
         InitializeButtons();
         InitializeTools();
+        // [head_motion] 双舵机云台。放在这里是因为要在音频/网络起来之前就把
+        // 两路 PWM 定到 90° 中位，避免舵机上电后无信号乱摆。
+        HeadMotion::GetInstance().Initialize(HEAD_YAW_GPIO, HEAD_PITCH_GPIO);
+        // [presence_greeting] config.h 里 PRESENCE_PIR_GPIO 已设为 GPIO_NUM_NC，
+        // 所以这一行是空操作：不建定时器、不读引脚，只打一行 disabled 日志。
+        // 换雷达恢复时：把宏改成新引脚号，再把 InitializeTools() 里那三段 MCP 加回。
+        PresenceGreeting::GetInstance().Initialize(PRESENCE_PIR_GPIO);
     }
 
     virtual Led* GetLed() override {
