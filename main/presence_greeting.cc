@@ -35,6 +35,11 @@ constexpr int kPollIntervalMs = 200;
 // 要求高电平连续维持 600ms 才认作一次到访，避免接线动作白吃冷却。
 constexpr int kDebounceMs = 600;
 
+// 悬空判定区间：既不是模块拉低的 0V，也不是模块输出的 ~3.1V。
+// OUT 线断开、杜邦线内部断芯、面包板孔没夹紧，都会让引脚浮在这个区间乱飘。
+constexpr int kFloatingLowMv = 150;
+constexpr int kFloatingHighMv = 2800;
+
 // 诊断心跳：每 10 秒一行电平快照。人坐着不动时也能判断传感器是否在输出。
 constexpr int64_t kReportIntervalUs = 10LL * 1000000LL;
 
@@ -110,8 +115,9 @@ bool PresenceGreeting::Initialize(gpio_num_t pin) {
     cfg.pin_bit_mask = 1ULL << static_cast<int>(pin_);
     cfg.mode = GPIO_MODE_INPUT;
     cfg.pull_up_en = GPIO_PULLUP_DISABLE;
-    // 模块输出是推挽的，下拉只是为了上电瞬间悬空时不误判为有人。
-    cfg.pull_down_en = GPIO_PULLDOWN_ENABLE;
+    // 不下拉：模块是推挽输出，自己会把引脚拉到 0V。开下拉会掩盖"OUT 线断开"
+    // 这种故障——断线和模块静默都会读成稳定的 0，只有悬空才表现为漂移。
+    cfg.pull_down_en = GPIO_PULLDOWN_DISABLE;
     cfg.intr_type = GPIO_INTR_DISABLE;
     ESP_ERROR_CHECK(gpio_config(&cfg));
     digital_cfg_ = cfg;
@@ -172,6 +178,17 @@ int PresenceGreeting::ReadPinMillivolts() {
     return raw * 3100 / 4095;
 }
 
+int PresenceGreeting::MedianMv() {
+    int a = ReadPinMillivolts();
+    int b = ReadPinMillivolts();
+    int c = ReadPinMillivolts();
+    // 三数取中，避开单次 ADC 噪声。
+    if (a > b) { const int t = a; a = b; b = t; }
+    if (b > c) { const int t = b; b = c; c = t; }
+    if (a > b) { const int t = a; a = b; b = t; }
+    return b;
+}
+
 void PresenceGreeting::SetEnabled(bool enabled) {
     enabled_ = enabled;
     Settings settings(kNvsNamespace, true);
@@ -197,7 +214,7 @@ void PresenceGreeting::OnTick() {
                 last_report_us_ = now_us;
                 ESP_LOGI(TAG, "Warm-up %llds/%ds, level=%d mv=%d",
                          static_cast<long long>((now_us - start_us_) / 1000000LL), kWarmupSec,
-                         level ? 1 : 0, ReadPinMillivolts());
+                         level ? 1 : 0, MedianMv());
             }
             return;
         }
@@ -240,7 +257,13 @@ void PresenceGreeting::OnTick() {
     if (pending_trigger_ && high_since_us_ != 0 &&
         now_us - high_since_us_ >= static_cast<int64_t>(kDebounceMs) * 1000LL) {
         pending_trigger_ = false;
-        ESP_LOGI(TAG, "PIR rise confirmed after %dms", kDebounceMs);
+        const int mv = MedianMv();
+        if (mv > kFloatingLowMv && mv < kFloatingHighMv) {
+            // 引脚在中间电压，只能是悬空。丢掉，别把干扰当成人。
+            ESP_LOGW(TAG, "Rise ignored: pin floating (%dmV), check the OUT wire", mv);
+            return;
+        }
+        ESP_LOGI(TAG, "PIR rise confirmed after %dms (mv=%d)", kDebounceMs, mv);
         OnPresence();
     }
 
@@ -253,8 +276,10 @@ void PresenceGreeting::OnTick() {
     // 心跳：坐着不动时也能从日志看出传感器到底有没有在输出，以及卡在哪一条规则。
     if (now_us - last_report_us_ >= kReportIntervalUs) {
         last_report_us_ = now_us;
-        ESP_LOGI(TAG, "Poll level=%d mv=%d armed=%d cooldown=%llds state=%d", level ? 1 : 0,
-                 ReadPinMillivolts(), armed_ ? 1 : 0,
+        const int mv = MedianMv();
+        const bool floating = mv > kFloatingLowMv && mv < kFloatingHighMv;
+        ESP_LOGI(TAG, "Poll level=%d mv=%d%s armed=%d cooldown=%llds state=%d", level ? 1 : 0, mv,
+                 floating ? " FLOATING(out wire?)" : "", armed_ ? 1 : 0,
                  static_cast<long long>(CooldownRemainingSec(now_us)),
                  static_cast<int>(Application::GetInstance().GetDeviceState()));
     }

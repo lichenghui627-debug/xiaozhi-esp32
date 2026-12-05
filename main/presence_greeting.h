@@ -57,6 +57,8 @@ private:
     // 诊断用：读引脚上的实际电压（mV），-1 表示 ADC 不可用。
     // 数字量只能看出 0/1，看不出"悬空在 1 点几伏"或"卡在 4.xV"这类故障。
     int ReadPinMillivolts();
+    // 连采三次取中值，压掉 ADC 底噪；用于判断"悬空（漂移）"还是"被模块主动拉低"。
+    int MedianMv();
 
     bool enabled_ = true;
     bool warmup_done_ = false;
