@@ -1,0 +1,108 @@
+name: Build Hourly Chime Firmware
+
+# 只为一个目的存在：把 hourly_chime 补丁编译成可直接 esptool 刷写的 merged-binary.bin。
+# 不跑矩阵、不跑测试，出包即止，省时间。
+
+on:
+  # 只保留手动/API 触发。补丁文件是逐个通过 Contents API 提交的，
+  # 若挂 push 触发器，9 个文件会触发 9 次构建，纯属浪费。
+  workflow_dispatch:
+    inputs:
+      board:
+        description: "Board type (main/boards/<name>)"
+        required: true
+        default: bread-compact-wifi
+      variant:
+        description: "Build variant name (config.json 里的 builds[].name)"
+        required: true
+        default: bread-compact-wifi
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build ${{ inputs.variant || 'bread-compact-wifi' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    container:
+      image: espressif/idf:release-v6.1
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 1
+
+      - name: Mark workspace safe for git
+        shell: bash
+        run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
+
+      # 整点语音在编译前生成，编译时由 gen_lang.py 以汇编符号编进 app。
+      # 云端有网络和 ffmpeg，本地两样都没有，所以这一步只能放在这里做。
+      # 注意：容器里的系统 python 没有 pip，必须 source IDF 的 export.sh 用它的 venv。
+      - name: Generate hourly chime audio
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo "--- ffmpeg: apt 优先，失败就靠 imageio-ffmpeg ---"
+          for i in 1 2 3; do
+            if command -v ffmpeg >/dev/null 2>&1; then
+              echo "已有 ffmpeg，跳过 apt"
+              break
+            fi
+            (apt-get -o Acquire::Retries=3 update -qq \
+              && apt-get install -y -qq --no-install-recommends ffmpeg) && break
+            echo "apt 第 $i 次失败，重试"
+            sleep 3
+          done
+          echo "--- python env ---"
+          source "$IDF_PATH/export.sh"
+          python -m pip install --quiet --no-cache-dir edge-tts imageio-ffmpeg
+          echo "--- synth ---"
+          python scripts/gen_chime_audio.py
+          echo "--- mirror into en-US ---"
+          # 实测固件的 LANG_DIR 是 en-US（构建日志里是 "Generating en-US language config"），
+          # CMake 每次都会拿 en-US 目录重建 lang_config.h，只放 zh-CN 的话符号根本不存在。
+          cp -f main/assets/locales/zh-CN/chime_*.ogg main/assets/locales/en-US/
+          cp -f main/assets/locales/zh-CN/greet_*.ogg main/assets/locales/en-US/
+          ls -1 main/assets/locales/en-US/chime_*.ogg | wc -l
+          ls -1 main/assets/locales/en-US/greet_*.ogg | wc -l
+          python scripts/gen_lang.py --language en-US --output main/assets/lang_config.h
+          grep -c "OGG_CHIME_" main/assets/lang_config.h
+          grep -c "OGG_GREET_" main/assets/lang_config.h
+          echo "--- check ---"
+          ls -1 main/assets/locales/zh-CN/chime_*.ogg | wc -l
+          du -ch main/assets/locales/zh-CN/chime_*.ogg main/assets/locales/zh-CN/greet_*.ogg | tail -1
+
+      - name: Build firmware
+        shell: bash
+        env:
+          BOARD: ${{ inputs.board || 'bread-compact-wifi' }}
+          VARIANT: ${{ inputs.variant || 'bread-compact-wifi' }}
+        run: |
+          set -euo pipefail
+          source "$IDF_PATH/export.sh"
+          echo "IDF: $(idf.py --version)"
+          python scripts/build.py "$BOARD" --name "$VARIANT"
+          echo "--- output ---"
+          ls -lh build/merged-binary.bin
+          python -c "import hashlib;d=open('build/merged-binary.bin','rb').read();print('SIZE:',len(d));print('MD5 :',hashlib.md5(d).hexdigest());print('HEAD:',d[:4].hex())"
+
+      - name: Upload merged binary
+        uses: actions/upload-artifact@v7
+        with:
+          name: chime-${{ inputs.variant || 'bread-compact-wifi' }}
+          path: build/merged-binary.bin
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Upload build log on failure
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: build-log-${{ github.run_id }}
+          path: |
+            build/log/*.log
+            build/**/*.log
+          if-no-files-found: ignore
+          retention-days: 7
