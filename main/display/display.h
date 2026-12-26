@@ -63,6 +63,10 @@ public:
     virtual bool IsMonochrome() const { return false; }
     virtual bool SupportsGuiOperations() const { return false; }
     virtual void SetHideSubtitle(bool hide) { (void)hide; }
+    // [attention_alert] WorkBuddy 人工介入提醒遮罩（128x32 单色屏实现，其余显示设备忽略）。
+    virtual void ShowAttentionOverlay(bool show) { (void)show; }
+    // [celebration] WorkBuddy 任务完成庆祝特效：全屏烟花（128x32 单色屏实现，其余忽略）。
+    virtual void ShowCelebration(bool show) { (void)show; }
     virtual bool InsertAnimDialog(const char* name, uint32_t duration_ms) {
         (void)name;
         (void)duration_ms;
