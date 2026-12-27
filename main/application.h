@@ -115,6 +115,8 @@ public:
     bool UpgradeFirmware(const std::string& url, const std::string& version = "");
     bool CanEnterSleepMode();
     void SendMcpMessage(const std::string& payload);
+    bool EnsureAudioChannel();  // [hourly_chime]
+    bool InjectUserText(const std::string& text);  // [hourly_chime]
     void RegisterMcpBroadcastCallback(std::function<void(const std::string&)> callback);
     void SetAecMode(AecMode mode);
     AecMode GetAecMode() const { return aec_mode_; }
@@ -158,6 +160,17 @@ private:
     bool play_popup_on_listening_ = false;  // Flag to play popup sound after state changes to listening
     bool pending_listening_start_ = false;  // Waiting for playback to drain before starting listening (auto mode)
     int clock_ticks_ = 0;
+    // [listen_timeout] Auto-exit listening when the user stops talking.
+    int listen_idle_seconds_ = 0;   // seconds without voice activity in listening state
+    int listen_total_seconds_ = 0;  // total seconds spent in listening state
+    // [head_motion] 用户主动唤醒（唤醒词/按键）后置位，真正进入 listening 时消费掉，
+    // 保证"每次唤醒点一次头"，而 TTS 结束后自动回到 listening 不算唤醒、不点头。
+    bool wake_nod_pending_ = false;
+    // [head_motion] 本轮 listening 里是否真的检测到过用户说话。
+    // 只有"说过话又停下"才是"等 AI 回复"，否则刚唤醒还没开口就被当成思考了。
+    bool listening_voice_seen_ = false;
+    // [head_motion] 本次 VAD 上升沿的时刻，用来过滤 TTS 尾音那种一两百毫秒的假说话。
+    int64_t vad_rise_ms_ = 0;
     TaskHandle_t activation_task_handle_ = nullptr;
 
 
