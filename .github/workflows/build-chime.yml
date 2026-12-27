@@ -65,14 +65,25 @@ jobs:
           # CMake 每次都会拿 en-US 目录重建 lang_config.h，只放 zh-CN 的话符号根本不存在。
           cp -f main/assets/locales/zh-CN/chime_*.ogg main/assets/locales/en-US/
           cp -f main/assets/locales/zh-CN/greet_*.ogg main/assets/locales/en-US/
+          cp -f main/assets/locales/zh-CN/alert_*.ogg main/assets/locales/en-US/
+          cp -f main/assets/locales/zh-CN/complete_*.ogg main/assets/locales/en-US/
+          cp -f main/assets/locales/zh-CN/wechat_*.ogg main/assets/locales/en-US/
           ls -1 main/assets/locales/en-US/chime_*.ogg | wc -l
           ls -1 main/assets/locales/en-US/greet_*.ogg | wc -l
+          ls -1 main/assets/locales/en-US/alert_*.ogg | wc -l
+          ls -1 main/assets/locales/en-US/complete_*.ogg | wc -l
+          ls -1 main/assets/locales/en-US/wechat_*.ogg | wc -l
           python scripts/gen_lang.py --language en-US --output main/assets/lang_config.h
           grep -c "OGG_CHIME_" main/assets/lang_config.h
           grep -c "OGG_GREET_" main/assets/lang_config.h
+          grep -c "OGG_ALERT_" main/assets/lang_config.h
+          grep -c "OGG_COMPLETE_" main/assets/lang_config.h
+          grep -q "OGG_COMPLETE_DONE" main/assets/lang_config.h || { echo "OGG_COMPLETE_DONE missing"; exit 1; }
+          grep -c "OGG_WECHAT_" main/assets/lang_config.h
+          grep -q "OGG_WECHAT_MSG" main/assets/lang_config.h || { echo "OGG_WECHAT_MSG missing"; exit 1; }
           echo "--- check ---"
           ls -1 main/assets/locales/zh-CN/chime_*.ogg | wc -l
-          du -ch main/assets/locales/zh-CN/chime_*.ogg main/assets/locales/zh-CN/greet_*.ogg | tail -1
+          du -ch main/assets/locales/zh-CN/chime_*.ogg main/assets/locales/zh-CN/greet_*.ogg main/assets/locales/zh-CN/alert_*.ogg main/assets/locales/zh-CN/complete_*.ogg main/assets/locales/zh-CN/wechat_*.ogg | tail -1
 
       - name: Build firmware
         shell: bash

@@ -29,6 +29,24 @@ GREETINGS = {
     "greet_evening": "晚上好呀，我在呢",
 }
 
+# WorkBuddy 人工介入提醒音：文件名 alert_*.ogg 会让 gen_lang.py 生成 OGG_ALERT_* 符号，
+# 由 attention_alert.cc 在收到提醒请求时循环播放。改文案只需动这里。
+ALERTS = {
+    "alert_attention": "主人，有任务需要你确认一下",
+}
+
+# WorkBuddy 任务完成庆祝语音：文件名 complete_*.ogg -> OGG_COMPLETE_* 符号，
+# 由 attention_alert.cc 的 celebrate 流程播放一次。改文案只需动这里。
+CELEBRATIONS = {
+    "complete_done": "主人，任务已经完成啦",
+}
+
+# 电脑端微信新消息提醒音：文件名 wechat_*.ogg -> OGG_WECHAT_* 符号，
+# 由 attention_alert.cc 的 wechat 流程在首次提醒时播放一次。改文案只需动这里。
+WECHAT = {
+    "wechat_msg": "来微信了",
+}
+
 OUT_DIR = os.path.join("main", "assets", "locales", "zh-CN")
 # 采样率 16k、单声道、60ms 帧：与固件 opus 解码器的期望参数一致，
 # 参数不对会在解码阶段丢帧，表现为"播了但没声"。
@@ -147,15 +165,58 @@ async def main() -> int:
                 sys.exit(f"{name}.ogg 只有 {size} 字节，转码可疑")
             print(f"  {name:<16} {text:<10} {size:>6} bytes", flush=True)
 
+        # WorkBuddy 人工介入提醒音
+        for name, text in ALERTS.items():
+            mp3 = os.path.join(tmp, f"{name}.mp3")
+            ogg = os.path.join(OUT_DIR, f"{name}.ogg")
+            await synth(text, mp3, args.voice)
+            encode(ffmpeg, encode_args, mp3, ogg)
+            size = os.path.getsize(ogg)
+            if size < 800:
+                sys.exit(f"{name}.ogg 只有 {size} 字节，转码可疑")
+            print(f"  {name:<16} {text:<10} {size:>6} bytes", flush=True)
+
+        # WorkBuddy 任务完成庆祝语音
+        for name, text in CELEBRATIONS.items():
+            mp3 = os.path.join(tmp, f"{name}.mp3")
+            ogg = os.path.join(OUT_DIR, f"{name}.ogg")
+            await synth(text, mp3, args.voice)
+            encode(ffmpeg, encode_args, mp3, ogg)
+            size = os.path.getsize(ogg)
+            if size < 800:
+                sys.exit(f"{name}.ogg 只有 {size} 字节，转码可疑")
+            print(f"  {name:<16} {text:<10} {size:>6} bytes", flush=True)
+
+        # 电脑端微信新消息提醒音
+        for name, text in WECHAT.items():
+            mp3 = os.path.join(tmp, f"{name}.mp3")
+            ogg = os.path.join(OUT_DIR, f"{name}.ogg")
+            await synth(text, mp3, args.voice)
+            encode(ffmpeg, encode_args, mp3, ogg)
+            size = os.path.getsize(ogg)
+            if size < 800:
+                sys.exit(f"{name}.ogg 只有 {size} 字节，转码可疑")
+            print(f"  {name:<16} {text:<10} {size:>6} bytes", flush=True)
+
     total = sum(
         os.path.getsize(os.path.join(OUT_DIR, f"chime_{h}.ogg")) for h in range(24)
     )
     greet_total = sum(
         os.path.getsize(os.path.join(OUT_DIR, f"{name}.ogg")) for name in GREETINGS
     )
+    alert_total = sum(
+        os.path.getsize(os.path.join(OUT_DIR, f"{name}.ogg")) for name in ALERTS
+    )
+    celebrate_total = sum(
+        os.path.getsize(os.path.join(OUT_DIR, f"{name}.ogg")) for name in CELEBRATIONS
+    )
+    wechat_total = sum(
+        os.path.getsize(os.path.join(OUT_DIR, f"{name}.ogg")) for name in WECHAT
+    )
     print(
-        f"完成：24 段整点 + {len(GREETINGS)} 段问候，"
-        f"共 {(total + greet_total) / 1024:.1f} KB",
+        f"完成：24 段整点 + {len(GREETINGS)} 段问候 + {len(ALERTS)} 段提醒 + "
+        f"{len(CELEBRATIONS)} 段完成庆祝 + {len(WECHAT)} 段微信提醒，"
+        f"共 {(total + greet_total + alert_total + celebrate_total + wechat_total) / 1024:.1f} KB",
         flush=True,
     )
     return 0

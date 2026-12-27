@@ -12,12 +12,12 @@
 // 行为约定：
 //  1) 上电预热 60 秒。PIR 模块刚上电时输出全是噪声，不屏蔽会在开机时自己跟
 //     自己打招呼。预热从 ESP32 启动开始计（保守：ESP32 重启也重新屏蔽一分钟）。
-//  2) 只有"无感应持续 30 秒"之后才重新武装（armed）。人一直在场时输出会反复
-//     跳变，但 armed 只在上升沿被消费一次，所以不会连续唤醒。
-//  3) 两次招呼之间至少隔 5 分钟（最小间隔）。PIR 只能测运动，人坐着不动
-//     30 秒就会被误判为"离开"，这道保险用来兜住误判。
-//  4) 复用整点报时的静音时段：静音时段内只记日志不出声。
-//  5) 冷却时间写入 NVS，重启后仍然生效，避免"重启就来一句"。
+//  2) 重新武装只有一个条件：检测到人离开，并且从离开那一刻起连续 300 秒无感应。
+//     人在场、离开不满 300 秒、或中途又回来（上升沿会清零计时），都不会再次打招呼。
+//  3) 开机那次例外：预热结束时若人已在场，直接招呼一次，不受冷却限制；
+//     若视野清空则进入武装状态，第一个人进来即视为开机第一次招呼。
+//  4) 复用整点报时的静音时段：静音时段内只记日志不出声（开机补播在静音时段直接丢弃）。
+//  5) 上次问候时刻写入 NVS，但开机那一次会清掉内存里的冷却起点，所以重启必打招呼。
 //
 // 播放走 Application::PlaySound（内嵌 ogg），不联网、不进入聆听、不碰状态机。
 class PresenceGreeting {
@@ -38,7 +38,8 @@ public:
     bool sensor_high() const { return last_level_; }
     bool armed() const { return armed_; }
     bool warmed_up() const { return warmup_done_; }
-    // 距离下次可以问候还有多少秒；返回 0 表示冷却已过。
+    // 距离下次可以问候还有多少秒。
+    // 0 = 已就绪（已武装或开机补播待发）；-1 = 人在场，尚未进入"离开"计时。
     int seconds_until_ready() const;
 
 private:
@@ -50,6 +51,10 @@ private:
     static void TickCallback(void* arg);
     void OnTick();
     void OnPresence();
+    // 开机补播：预热结束时人已在场，播一次且不受冷却限制。
+    void MaybeBootGreet();
+    // 统一出口：记账（armed/冷却/NVS）+ 派发到主任务播放，附带云台问候动作。
+    void DispatchGreeting(bool boot);
 
     void PersistLastGreet(int64_t epoch);
     int64_t CooldownRemainingSec(int64_t now_us) const;
@@ -75,6 +80,7 @@ private:
 
     bool pending_trigger_ = false;  // 已见到上升沿，正在等待去抖确认
     bool pending_greet_ = false;  // 手动测试：等设备空闲后补播
+    bool boot_greet_pending_ = false;  // 开机补播：预热结束时人在场，等空闲后播一次
     int pending_greet_hour_ = 12;
 
     // [diag] 引脚电压采样。GPIO1..10 对应 ADC1_CH0..CH9。

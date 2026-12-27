@@ -3,6 +3,7 @@
 #include "application.h"
 #include "assets/lang_config.h"
 #include "board.h"
+#include "display.h"
 #include "settings.h"
 
 #include <esp_log.h>
@@ -268,6 +269,11 @@ void HourlyChime::DoChime(int hour) {
         if (app.GetDeviceState() != kDeviceStateIdle) {
             ESP_LOGW(TAG, "Chime dropped: state changed before dispatch");
             return;
+        }
+        // [hourly_chime_anim] C3 逐字弹入动画（128x32 单色屏）：与报时语音同时起播，约 2.65s 自动收尾。
+        auto* display = Board::GetInstance().GetDisplay();
+        if (display != nullptr) {
+            display->PlayHourlyChime(h);
         }
         // 直接播放内嵌 ogg。PlaySound 内部会在功放关闭时自动上电，
         // 播完由 audio_power_timer 收回，不需要手动管输出使能。

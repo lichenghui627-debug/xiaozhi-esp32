@@ -2,6 +2,9 @@
 
 #include "application.h"
 #include "assets/lang_config.h"
+#include "board.h"
+#include "display.h"
+#include "head_motion.h"  // [head_motion] 问候时让云台一起打招呼
 #include "hourly_chime.h"
 #include "settings.h"
 
@@ -46,11 +49,15 @@ constexpr int64_t kReportIntervalUs = 10LL * 1000000LL;
 // 上电预热：HC-SR505 手册写 30-60 秒，取上限。
 constexpr int kWarmupSec = 60;
 
-// 无感应满该秒数才重新武装。人一直在场时输出反复跳变，但上升沿只消费一次。
-constexpr int kRearmAbsenceSec = 30;
+// 重新武装条件：必须"检测到人离开，并从离开那一刻起持续 300 秒无感应"。
+// 计时起点是下降沿（人离开），不是上次问候的时刻。
+// 人在场、离开不满 300 秒、或这段时间里又回来了（上升沿会把 low_since_us_ 清掉），
+// 都不满足重新武装，也就永远不会触发下一次问候。
+constexpr int kRearmAbsenceSec = 300;
 
-// 两次问候的最小间隔，用来兜住"人坐着不动被误判为离开"。
-constexpr int kMinGapSec = 300;
+// 两次问候的最小间隔。重新武装已经要求 300 秒无感应，这里只留 20s 兜住传感器
+// 短时误抖与开机补播，正常路径上不会成为瓶颈。
+constexpr int kMinGapSec = 20;
 
 // 早于该时间戳（2025-01-01 UTC）视为时间未同步：此时既判不了静音时段，也判不了
 // 问候语该用早上/下午/晚上，干脆保持静默。
@@ -223,11 +230,21 @@ void PresenceGreeting::OnTick() {
         last_level_ = level;
         high_since_us_ = level ? now_us : 0;
         pending_trigger_ = false;
-        low_since_us_ = now_us;
-        armed_ = false;
+        // 预热结束时如果视野内没人，直接武装：第一个人进来就是"开机第一次招呼"。
+        // 如果已经有人，就挂一个开机补播（不等冷却、不等 30/300 秒），
+        // 播完之后按"离开满 300 秒"重新武装。
+        armed_ = !level;
+        boot_greet_pending_ = level;
+        low_since_us_ = level ? 0 : now_us;
+        // 开机的这一次不受上次运行的冷却约束：清掉内存里的上次问候时刻，
+        // NVS 里的值不动，重启前那次问候的记录仍然保留。
+        last_greet_us_ = 0;
+        last_greet_epoch_ = 0;
         last_report_us_ = now_us;
-        ESP_LOGI(TAG, "Warm-up done (%ds), level=%d. Waiting %ds of absence to arm.", kWarmupSec,
-                 level ? 1 : 0, kRearmAbsenceSec);
+        ESP_LOGI(TAG, "Warm-up done (%ds), level=%d -> armed=%d (%s)", kWarmupSec, level ? 1 : 0,
+                 armed_ ? 1 : 0,
+                 level ? "boot greeting queued, re-arm needs 300s absence"
+                       : "clear view, armed immediately");
         return;
     }
 
@@ -270,16 +287,21 @@ void PresenceGreeting::OnTick() {
     if (!level && !armed_ &&
         now_us - low_since_us_ >= static_cast<int64_t>(kRearmAbsenceSec) * 1000000LL) {
         armed_ = true;
-        ESP_LOGI(TAG, "Re-armed after %ds of absence", kRearmAbsenceSec);
+        ESP_LOGI(TAG, "Re-armed after %ds of absence (counted from last fall)", kRearmAbsenceSec);
     }
+
+    // 开机补播：预热结束时人就在场，不受冷却限制，但必须等设备空闲、时间同步，
+    // 否则会在联网过程中或深夜开口。
+    MaybeBootGreet();
 
     // 心跳：坐着不动时也能从日志看出传感器到底有没有在输出，以及卡在哪一条规则。
     if (now_us - last_report_us_ >= kReportIntervalUs) {
         last_report_us_ = now_us;
         const int mv = MedianMv();
         const bool floating = mv > kFloatingLowMv && mv < kFloatingHighMv;
-        ESP_LOGI(TAG, "Poll level=%d mv=%d%s armed=%d cooldown=%llds state=%d", level ? 1 : 0, mv,
-                 floating ? " FLOATING(out wire?)" : "", armed_ ? 1 : 0,
+        ESP_LOGI(TAG, "Poll level=%d mv=%d%s armed=%d boot=%d ready_in=%ds cooldown=%llds state=%d",
+                 level ? 1 : 0, mv, floating ? " FLOATING(out wire?)" : "", armed_ ? 1 : 0,
+                 boot_greet_pending_ ? 1 : 0, seconds_until_ready(),
                  static_cast<long long>(CooldownRemainingSec(now_us)),
                  static_cast<int>(Application::GetInstance().GetDeviceState()));
     }
@@ -297,8 +319,13 @@ void PresenceGreeting::OnTick() {
         const std::string_view sound = GreetingSound(pending_greet_hour_);
         ESP_LOGI(TAG, "GreetNow playing (hour=%d)", pending_greet_hour_);
         Application::GetInstance().Schedule([sound]() {
+            auto* display = Board::GetInstance().GetDisplay();
+            if (display != nullptr) {
+                display->PlayGreetingPeek();  // [greeting_peek] B4 探头张望动画
+            }
+            HeadMotion::GetInstance().OnPresenceGreet();
             Application::GetInstance().PlaySound(sound);
-            ESP_LOGI(TAG, "GreetNow played");
+            ESP_LOGI(TAG, "GreetNow played (with head motion + peek)");
         });
     }
 }
@@ -355,15 +382,33 @@ void PresenceGreeting::OnPresence() {
         return;
     }
 
-    // 到这里才真正兑现这次到访：本次到访只问候一次，必须重新满足 30 秒无感应才再武装。
-    armed_ = false;
-    last_greet_us_ = now_us;
-    last_greet_epoch_ = static_cast<int64_t>(now);
-    PersistLastGreet(last_greet_epoch_);
+    // 到这里才真正兑现这次到访：本次到访只问候一次。
+    // 之后必须"人离开、并从离开时刻起继续空场 300 秒"才会重新武装。
+    DispatchGreeting(false);
+}
 
-    const int hour = tmv.tm_hour;
+void PresenceGreeting::DispatchGreeting(bool boot) {
+    const int64_t now_us = NowUs();
+    const time_t now = time(nullptr);
+
+    // 时间戳在 ota.cc 里已并入时区偏移，等价本地墙钟，所以必须用 gmtime_r。
+    int hour = 12;  // 时间没同步时的兜底时段
+    if (now >= kMinSyncedEpoch) {
+        struct tm tmv = {};
+        gmtime_r(&now, &tmv);
+        hour = tmv.tm_hour;
+    }
+
+    armed_ = false;
+    boot_greet_pending_ = false;
+    last_greet_us_ = now_us;
+    if (now >= kMinSyncedEpoch) {
+        last_greet_epoch_ = static_cast<int64_t>(now);
+        PersistLastGreet(last_greet_epoch_);
+    }
+
     const std::string_view sound = GreetingSound(hour);
-    ESP_LOGI(TAG, "Greeting queued: %02d:%02d (local ogg playback)", hour, tmv.tm_min);
+    ESP_LOGI(TAG, "Greeting queued%s: hour=%d (local ogg playback)", boot ? " [boot]" : "", hour);
 
     // 定时器任务里不直接播音频，切回主任务，避免跟音频线程抢锁（与整点报时一致）。
     Application::GetInstance().Schedule([sound]() {
@@ -372,9 +417,58 @@ void PresenceGreeting::OnPresence() {
             ESP_LOGW(TAG, "Greeting dropped: state changed before dispatch");
             return;
         }
+        // 先起屏幕动画/动作再播声音：声音首包有几十毫秒延迟，动作先到才不会出现
+        // "先说'我在呢'，头才慢吞吞抬起来"这种对不上的感觉。
+        auto* display = Board::GetInstance().GetDisplay();
+        if (display != nullptr) {
+            display->PlayGreetingPeek();  // [greeting_peek] B4 探头张望动画
+        }
+        HeadMotion::GetInstance().OnPresenceGreet();
         app.PlaySound(sound);
-        ESP_LOGI(TAG, "Greeting played");
+        ESP_LOGI(TAG, "Greeting played (with head motion + peek)");
     });
+}
+
+void PresenceGreeting::MaybeBootGreet() {
+    if (!boot_greet_pending_) {
+        return;
+    }
+    if (!enabled_) {
+        boot_greet_pending_ = false;
+        ESP_LOGI(TAG, "Boot greeting skipped: disabled");
+        return;
+    }
+    // 设备还在联网/聆听/说话时先挂着，等回到 idle；这一步不能消费掉补播。
+    if (Application::GetInstance().GetDeviceState() != kDeviceStateIdle) {
+        return;
+    }
+
+    const time_t now = time(nullptr);
+    if (now < kMinSyncedEpoch) {
+        // 开机头两分钟等时间同步，这样才能判断是不是深夜；
+        // 过了还没同步（多半是没网）就用默认时段兜底，别让"开机打招呼"永远兑现不了。
+        if (NowUs() - start_us_ < 120LL * 1000000LL) {
+            return;
+        }
+        ESP_LOGW(TAG, "Boot greeting: time still not synced, using default hour");
+        DispatchGreeting(true);
+        return;
+    }
+
+    struct tm tmv = {};
+    gmtime_r(&now, &tmv);
+    if (InQuietHours(tmv.tm_hour)) {
+        // 深夜开机的安静优先于"开机必打招呼"：丢掉补播，之后按 300 秒规则来。
+        boot_greet_pending_ = false;
+        ESP_LOGI(TAG, "Boot greeting dropped: quiet hours (%02d:%02d)", tmv.tm_hour, tmv.tm_min);
+        return;
+    }
+    if (tmv.tm_min == 0 && tmv.tm_sec < kChimeGuardSec) {
+        return;  // 让整点报时先播，几十秒后再补
+    }
+
+    ESP_LOGI(TAG, "Boot greeting (cooldown bypassed)");
+    DispatchGreeting(true);
 }
 
 bool PresenceGreeting::GreetNow() {
@@ -411,7 +505,16 @@ int PresenceGreeting::seconds_until_ready() const {
         const int64_t left = static_cast<int64_t>(kWarmupSec) - elapsed;
         return left > 0 ? static_cast<int>(left) : 0;
     }
-    return static_cast<int>(CooldownRemainingSec(NowUs()));
+    if (boot_greet_pending_ || armed_) {
+        return 0;
+    }
+    if (last_level_) {
+        return -1;  // 人在场：还没到"离开"，倒计时无从谈起
+    }
+    // 人已离开：报"还要空场多少秒才重新武装"
+    const int64_t elapsed = (NowUs() - low_since_us_) / 1000000LL;
+    const int64_t left = static_cast<int64_t>(kRearmAbsenceSec) - elapsed;
+    return left > 0 ? static_cast<int>(left) : 0;
 }
 
 void PresenceGreeting::PersistLastGreet(int64_t epoch) {
