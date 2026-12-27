@@ -75,10 +75,39 @@ def log(msg):
     nx.log(f"[wechat-watch] {msg}")
 
 
+# 电脑版微信的进程名（4.x 为 Weixin.exe，旧版为 WeChat.exe）
+WEIXIN_EXE_NAMES = {"weixin.exe", "wechat.exe"}
+
+_k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+_k32.OpenProcess.restype = wt.HANDLE
+_k32.OpenProcess.argtypes = [wt.DWORD, wt.BOOL, wt.DWORD]
+_k32.QueryFullProcessImageNameW.restype = wt.BOOL
+_k32.QueryFullProcessImageNameW.argtypes = [wt.HANDLE, wt.DWORD, wt.LPWSTR, ctypes.POINTER(wt.DWORD)]
+_k32.CloseHandle.argtypes = [wt.HANDLE]
+
+
+def proc_basename(pid):
+    """取指定 PID 的可执行文件名（小写）。用 Win32 API 而不是 tasklist：
+    pythonw 无控制台运行时 subprocess 继承的标准句柄无效，会抛 WinError 6 导致取不到进程列表。"""
+    h = _k32.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
+    if not h:
+        return ""
+    try:
+        buf = ctypes.create_unicode_buffer(512)
+        size = wt.DWORD(512)
+        if _k32.QueryFullProcessImageNameW(h, 0, buf, ctypes.byref(size)):
+            return os.path.basename(buf.value).lower()
+        return ""
+    finally:
+        _k32.CloseHandle(h)
+
+
 def weixin_pids():
+    """枚举所有 Weixin.exe / WeChat.exe 的 PID（tasklist 兜底）。"""
     try:
         out = subprocess.check_output(
             ["tasklist", "/FI", "IMAGENAME eq Weixin.exe", "/FO", "CSV", "/NH"],
+            stdin=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
             creationflags=0x08000000,  # CREATE_NO_WINDOW
         ).decode("gbk", "replace")
     except Exception:
@@ -86,17 +115,31 @@ def weixin_pids():
     return {int(r[1]) for r in csv.reader(io.StringIO(out)) if len(r) >= 2 and r[1].isdigit()}
 
 
-def weixin_in_foreground():
-    """当前前台窗口是否属于微信（用户正在用电脑版微信）。"""
-    pids = weixin_pids()
-    if not pids:
-        return False
+def foreground_info():
+    """返回 (是否微信在前台, 可读描述)。描述用于日志排查。"""
     hwnd = user32.GetForegroundWindow()
     if not hwnd:
-        return False
+        return False, "foreground=<none>"
     pid = wt.DWORD()
     user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
-    return pid.value in pids
+    cls = ctypes.create_unicode_buffer(128)
+    user32.GetClassNameW(hwnd, cls, 128)
+    n = user32.GetWindowTextLengthW(hwnd)
+    title = ctypes.create_unicode_buffer(n + 2)
+    user32.GetWindowTextW(hwnd, title, n + 2)
+    exe = proc_basename(pid.value)
+    if exe:
+        in_wx = exe in WEIXIN_EXE_NAMES
+    else:
+        # 拿不到进程名时退回 PID 列表比对
+        in_wx = pid.value in weixin_pids()
+    desc = f"foreground=pid:{pid.value} exe={exe or '?'} cls={cls.value} title={title.value!r}"
+    return in_wx, desc
+
+
+def weixin_in_foreground():
+    """当前前台窗口是否属于微信（用户正在用电脑版微信）。"""
+    return foreground_info()[0]
 
 
 def snap():
@@ -170,6 +213,7 @@ def main():
     print(f"微信新消息监听已启动（{MSG_DIR}），Ctrl+C 退出")
     prev = snap()
     pending = False       # 是否已观测到写入但尚未上报
+    self_sent = False     # 本轮事件里写入发生的那一刻，前台是否属于微信
     first_change = 0.0    # 本轮事件第一次写入的时刻
     last_change = 0.0     # 本轮事件最近一次写入的时刻
     last_report = 0.0
@@ -190,21 +234,33 @@ def main():
                     print(time.strftime("%H:%M:%S") + f" write {[(k, prev.get(k), cur.get(k)) for k in changed]}"
                           + (" [db touched: checkpoint]" if db_touched else ""), flush=True)
                 if not db_touched and wal_touched:
+                    # 关键：在"写入发生的那一刻"采样前台窗口。之前是在静默 2 秒后采样，
+                    # 用户发完消息立刻切回别的窗口就会漏判，自己发的消息也被提醒。
+                    in_wx, fg_desc = foreground_info()
                     if not pending:
                         first_change = now
+                        self_sent = in_wx
+                        # 每次消息写入都记一行前台采样，便于事后核对"自己发 vs 别人发"
+                        log(f"msg write: in_weixin={int(in_wx)} {fg_desc} files={[k for k in changed]}")
+                    elif in_wx:
+                        self_sent = True
                     pending = True
                     last_change = now
+                    if args.debug:
+                        print(f"  -> in_weixin_foreground={in_wx} {fg_desc}", flush=True)
                 elif args.debug and db_touched:
                     print("  -> ignored (checkpoint)", flush=True)
             prev = cur
 
             if pending and (now - last_change >= QUIET_SEC or now - first_change >= MAX_HOLD_SEC):
                 pending = False
-                if weixin_in_foreground():
-                    log("skip: Weixin window is in foreground (user is using it)")
+                if self_sent:
+                    log(f"skip: message was sent/received while Weixin was in foreground ({fg_desc})")
                     if args.debug:
-                        print("skip: foreground is Weixin", flush=True)
+                        print("skip: self-sent in Weixin", flush=True)
+                    self_sent = False
                     continue
+                self_sent = False
                 # 两次上报至少隔 1.5 秒，防止 checkpoint 抖动造成连发
                 if now - last_report < 1.5:
                     continue
